@@ -11,7 +11,7 @@
     <PackageVersion Include="pdn-soundmodem-linux" Version="0.112.0" />
 
     <!-- Serial port enumeration for PTT. MIT. -->
-    <PackageVersion Include="System.IO.Ports" Version="10.0.15" />
+    <PackageVersion Include="System.IO.Ports" Version="10.0.16" />
 
     <!-- Avalonia: the front-end, on Windows and Linux. MIT. -->
     <PackageVersion Include="Avalonia" Version="12.2.1" />
