@@ -6,19 +6,19 @@
 
     <!-- pdn-soundmodem: the modem library (AGPL-3.0-or-later, its GPL parts kept GPL) and its Windows and Linux radio
          interface libraries (AGPL-3.0-or-later), released together on one version. -->
-    <PackageVersion Include="pdn-soundmodem" Version="0.114.0" />
-    <PackageVersion Include="pdn-soundmodem-windows" Version="0.114.0" />
-    <PackageVersion Include="pdn-soundmodem-linux" Version="0.114.0" />
+    <PackageVersion Include="pdn-soundmodem" Version="0.116.0" />
+    <PackageVersion Include="pdn-soundmodem-windows" Version="0.116.0" />
+    <PackageVersion Include="pdn-soundmodem-linux" Version="0.116.0" />
 
     <!-- Serial port enumeration for PTT. MIT. -->
     <PackageVersion Include="System.IO.Ports" Version="10.0.16" />
 
     <!-- Avalonia: the front-end, on Windows and Linux. MIT. -->
-    <PackageVersion Include="Avalonia" Version="12.2.1" />
-    <PackageVersion Include="Avalonia.Desktop" Version="12.2.1" />
-    <PackageVersion Include="Avalonia.Themes.Fluent" Version="12.2.1" />
-    <PackageVersion Include="Avalonia.Fonts.Inter" Version="12.2.1" />
-    <PackageVersion Include="Avalonia.Headless" Version="12.2.1" />
+    <PackageVersion Include="Avalonia" Version="12.2.2" />
+    <PackageVersion Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageVersion Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageVersion Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+    <PackageVersion Include="Avalonia.Headless" Version="12.2.2" />
 
     <!-- MVVM source generators for the view models. MIT. -->
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
