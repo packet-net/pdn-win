@@ -5,6 +5,10 @@ Each release's notes are its section here, taken word for word by the release pi
 operator: what they can now do, what changed that they will notice, what was fixed. See
 [docs/releasing.md](docs/releasing.md).
 
+## 0.4.1
+
+- **Fresh libraries and modem stack.** pdn-win moves to packet.net 0.59.0 and pdn-soundmodem 0.128.0, with Avalonia 12.2.2 and System.IO.Ports 10.0.16 alongside. The AX.25 stack carries the last few months of link fixes: dialling, XID negotiation, saved inputs during a connect, disconnect handling and timer behaviour are all steadier, and the modem library brings its accumulated fixes since 0.89.1. No pdn-win feature change.
+
 ## 0.4.0
 
 - **It tells you when a new version is out.** A little after it starts, and then once a day, it
