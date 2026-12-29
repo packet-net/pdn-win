@@ -5,6 +5,27 @@ Each release's notes are its section here, taken word for word by the release pi
 operator: what they can now do, what changed that they will notice, what was fixed. See
 [docs/releasing.md](docs/releasing.md).
 
+## 0.6.0
+
+- **Hear the receiver in the app.** A Listen button in the control strip plays the received audio on
+  the computer's default playback output (the default playback device on Windows, the ALSA default
+  on Linux), with a volume slider from -40 to 0 dB. It is muted while transmitting, and stopping or
+  losing the output says so in the console. The level defaults to -12 dB and is remembered.
+- **See what the modem is doing.** The console carries the modem's own decisions as they happen.
+  For OFDM-FM that is the measured signal, each speed and format choice, path reports, key-up
+  lead/TXDELAY learning, hiss-floor and receiver-level hints; other modes report their notices and
+  diagnostics. Noisy detail is rate limited with a note when lines are held back, and startup
+  warnings are kept until the console can show them.
+- **Carrier sense from a Tait radio.** Settings > Carrier sense can use the receiver audio's FM
+  squelch shape (the default) or a Tait TM8100/TM8200 on its CCDI control port: port, baud (1200 to
+  115200) and an optional RSSI threshold, polled every 100 ms for short bursts, or 0 for DCD only.
+  The DCD lamp shows `AUDIO`, `RADIO` or `NONE` (no station running) and the radio's RSSI, with a
+  tooltip saying what the source is and what is wrong. The station falls back to audio whenever the
+  radio cannot answer: a port that will not open, refused or lost PROGRESS messages, a faulted link,
+  a reset, or a timed-out or rejected poll. It turns PROGRESS messages back on after a restart or a
+  recovery and keeps a fresh DCD verdict across routine checks. Settings are normalised on load, and
+  the simulator never opens a configured radio port.
+
 ## 0.5.0
 
 - **The mode list now comes from pdn-soundmodem.** Instead of six hand-picked modes, pdn-lin and
