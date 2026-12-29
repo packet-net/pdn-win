@@ -77,6 +77,13 @@ public sealed class WindowTests(Ui ui) : IDisposable
             await model.ApplySettingsAsync(model.Settings with { Modem = model.Settings.Modem with { Mode = "afsk1200" } });
             model.Status.Should().Be(StationStatus.Live, "a mode change is taken on the running station");
             model.SelectedMode!.Mode.Should().Be("afsk1200");
+            for (int i = 0; i < 100 && !model.StatusText.Contains("afsk1200", StringComparison.Ordinal); i++)
+            {
+                await Task.Delay(50);
+                Ui.Settle();
+            }
+
+            model.StatusText.Should().Contain("afsk1200", "the running station really changed mode");
         }
         finally
         {
@@ -190,6 +197,8 @@ public sealed class WindowTests(Ui ui) : IDisposable
 
             model.OfdmFmBandwidthKhz = 5;
             model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(9);
+            model.OfdmFmBandwidthKhz = -5;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(11);
             model.OfdmFmBandwidthKhz = 0;
             model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(0);
             model.OfdmFmBandwidthKhz = 16;
@@ -229,6 +238,22 @@ public sealed class WindowTests(Ui ui) : IDisposable
         finally
         {
             await model.DisposeAsync();
+        }
+
+        var shifted = new MainViewModel(Store(new AppSettings
+        {
+            MyCall = "M0LTE",
+            Modem = new ModemSettings { Mode = "afsk1200", CentreFrequencyHz = 2000 },
+        }), new AvaloniaUiThread(), hardware: null);
+        try
+        {
+            shifted.ModeCentreHz.Should().BeApproximately(2000, 80, "the passband follows a non-default audio centre");
+            shifted.Passband!.Marks.Should().Contain(m => Math.Abs(m - 1500) < 1);
+            shifted.Passband.Marks.Should().Contain(m => Math.Abs(m - 2500) < 1);
+        }
+        finally
+        {
+            await shifted.DisposeAsync();
         }
     });
 

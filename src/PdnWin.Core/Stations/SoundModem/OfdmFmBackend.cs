@@ -15,6 +15,7 @@ internal sealed class OfdmFmBackend : IDisposable
     private readonly Channel<(byte[] Frame, DateTimeOffset At)> _monitor = Channel.CreateUnbounded<(byte[], DateTimeOffset)>();
     private readonly Action<HeardFrame> _frameHeard;
     private readonly TimeProvider _time;
+    private readonly Task _monitorPump;
     private bool _disposed;
 
     public OfdmFmBackend(
@@ -39,7 +40,7 @@ internal sealed class OfdmFmBackend : IDisposable
         _time = time;
         _frameHeard = frameHeard;
         Port.FrameReceived += OnFrameReceived;
-        _ = Task.Run(MonitorLoop);
+        _monitorPump = Task.Run(MonitorLoop);
     }
 
     public OfdmFmStationHost Host { get; }
@@ -52,7 +53,7 @@ internal sealed class OfdmFmBackend : IDisposable
 
     public OfdmFmSessionTuning Sessions { get; }
 
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
         if (_disposed)
         {
@@ -63,11 +64,23 @@ internal sealed class OfdmFmBackend : IDisposable
         Port.FrameReceived -= OnFrameReceived;
         _monitor.Writer.TryComplete();
         Sessions.Dispose();
-        Frames.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        await Frames.DisposeAsync().ConfigureAwait(false);
         Port.Dispose();
         Tuning.Dispose();
-        Host.Dispose();
+
+        // The host joins its decode workers; doing that on the thread pool keeps a decode in
+        // progress from freezing the UI thread that stopped the station or changed mode.
+        await Task.Run(Host.Dispose).ConfigureAwait(false);
+        try
+        {
+            await _monitorPump.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+        }
     }
+
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
     // Runs inside the host's lock: copy the frame out and return, so nothing slower (the monitor
     // formatter, the UI) runs there.

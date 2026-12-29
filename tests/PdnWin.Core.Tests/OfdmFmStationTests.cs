@@ -1,4 +1,5 @@
 using Packet.Ax25.Session;
+using Packet.Ax25.Transport;
 using Packet.Core;
 using Packet.SoundModem.Modems.OfdmFmStation;
 using PdnWin.Core.Sessions;
@@ -10,7 +11,8 @@ using FrameDirection = PdnWin.Core.Stations.FrameDirection;
 namespace PdnWin.Core.Tests;
 
 /// <summary>The adaptive OFDM-FM station over real-time audio wires: the pipeline of its own the
-/// station builds when the mode is ofdm-fm, its link tuning, identification note and mode swaps.</summary>
+/// station builds when the mode is ofdm-fm, its link tuning and advice, identification note and
+/// mode swaps.</summary>
 [Collection("audio")]
 public sealed class OfdmFmStationTests : IAsyncDisposable
 {
@@ -31,7 +33,7 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         _one = new SoundModemStation(_cardOne, new SoundModemStationOptions
         {
             Mode = FmModes.OfdmFm,
-            Callsign = "M0LTE-1",
+            Callsign = "M0LTE-9",
             OccupiedBandwidthKhz = 11,
             StateDirectory = _stateDir,
             ChannelAccess = new ChannelAccess(TxDelayMs: 150, Persistence: 255, SlotTimeMs: 50, TxTailMs: 30),
@@ -39,7 +41,7 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         _two = new SoundModemStation(_cardTwo, new SoundModemStationOptions
         {
             Mode = FmModes.OfdmFm,
-            Callsign = "M0LTE-2",
+            Callsign = "M1ABC-2",
             OccupiedBandwidthKhz = 11,
             StateDirectory = _stateDir,
             ChannelAccess = new ChannelAccess(TxDelayMs: 150, Persistence: 255, SlotTimeMs: 50, TxTailMs: 30),
@@ -62,10 +64,14 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Two_ofdm_fm_stations_exchange_ui_frames_across_a_mode_change_and_record_the_identification()
+    public async Task Two_ofdm_fm_stations_exchange_ui_frames_across_mode_changes_and_keep_the_identification_note()
     {
         _one.DspRate.Should().Be(48000);
         _two.DspRate.Should().Be(48000);
+        ISessionModePolicy policy = (ISessionModePolicy)_one.Transport;
+        policy.ExtendedConnect.Should().BeTrue("OFDM-FM dials SABME like pdn-soundmodem's own tool");
+        policy.PreConnectXidNegotiatesSrej.Should().BeFalse();
+
         var heard = new TaskCompletionSource<HeardFrame>();
         _two.FrameHeard += frame =>
         {
@@ -74,7 +80,7 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
                 heard.TrySetResult(frame);
             }
         };
-        await using var sessions = new SessionManager(_one.Transport, new SessionOptions { MyCall = Callsign.Parse("M0LTE-1") });
+        await using var sessions = new SessionManager(_one.Transport, new SessionOptions { MyCall = Callsign.Parse("M0LTE-9") });
 
         await sessions.SendUiAsync(Callsign.Parse("BEACON"), "hello in ofdm-fm", cancellationToken: TestContext.Current.CancellationToken);
 
@@ -83,7 +89,8 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         System.Text.Encoding.ASCII.GetString(frame.Bytes).Should().Contain("hello in ofdm-fm");
         _cardOne.Counting.Keyups.Should().BeGreaterThan(0, "station one keyed its PTT to send it");
 
-        string notePath = Path.Combine(_stateDir, "ofdm-fm", IdentificationNote.FileName("M0LTE-1", "one"));
+        // The identification is keyed on the base callsign, without the AX.25 SSID.
+        string notePath = Path.Combine(_stateDir, "ofdm-fm", IdentificationNote.FileName("M0LTE", "one"));
         var note = new IdentificationNote(notePath, TimeProvider.System, _ => { });
         DateTimeOffset? recorded = null;
         for (int i = 0; i < 100 && recorded is null; i++)
@@ -96,6 +103,8 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
 
         await _one.SetModeAsync("afsk1200", TestContext.Current.CancellationToken);
         await _two.SetModeAsync("afsk1200", TestContext.Current.CancellationToken);
+        policy.ExtendedConnect.Should().BeFalse("catalogue modes keep the plain SABM dial");
+        policy.PreConnectXidNegotiatesSrej.Should().BeTrue();
         var catalogue = new TaskCompletionSource<HeardFrame>();
         _two.FrameHeard += f =>
         {
@@ -109,6 +118,7 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
 
         await _one.SetModeAsync(FmModes.OfdmFm, TestContext.Current.CancellationToken);
         await _two.SetModeAsync(FmModes.OfdmFm, TestContext.Current.CancellationToken);
+        policy.ExtendedConnect.Should().BeTrue();
         var back = new TaskCompletionSource<HeardFrame>();
         _two.FrameHeard += f =>
         {
@@ -120,25 +130,62 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         await sessions.SendUiAsync(Callsign.Parse("BEACON"), "back in ofdm-fm", cancellationToken: TestContext.Current.CancellationToken);
         HeardFrame returned = await back.Task.WaitAsync(Patience, TestContext.Current.CancellationToken);
         System.Text.Encoding.ASCII.GetString(returned.Bytes).Should().Contain("back in ofdm-fm");
+
+        // A restarted station on the same base callsign (with a different SSID) finds the note
+        // and does not identify again before its first frame.
+        string noteBefore = File.ReadAllText(notePath);
+        await _one.DisposeAsync();
+        await using var replacement = new SoundModemStation(_cardOne, new SoundModemStationOptions
+        {
+            Mode = FmModes.OfdmFm,
+            Callsign = "M0LTE-7",
+            OccupiedBandwidthKhz = 11,
+            StateDirectory = _stateDir,
+        });
+        var second = new TaskCompletionSource<HeardFrame>();
+        _two.FrameHeard += f =>
+        {
+            if (f.Direction == FrameDirection.Received && f.Quality?.Mode == FmModes.OfdmFm)
+            {
+                second.TrySetResult(f);
+            }
+        };
+        await using var replacementSessions = new SessionManager(replacement.Transport, new SessionOptions { MyCall = Callsign.Parse("M0LTE-7") });
+        await replacementSessions.SendUiAsync(Callsign.Parse("BEACON"), "second from replacement", cancellationToken: TestContext.Current.CancellationToken);
+        HeardFrame secondFrame = await second.Task.WaitAsync(Patience, TestContext.Current.CancellationToken);
+        System.Text.Encoding.ASCII.GetString(secondFrame.Bytes).Should().Contain("second from replacement");
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        note.Read().Should().Be(recorded, "a restart inside the interval does not identify again");
+        File.ReadAllText(notePath).Should().Be(noteBefore);
     }
 
     [Fact]
-    public async Task Two_ofdm_fm_stations_hold_a_connected_session_with_the_modem_link_tuning()
+    public async Task Two_ofdm_fm_stations_hold_a_connected_session_with_the_modem_link_tuning_and_advice()
     {
-        await using var a = new SessionManager(_one.Transport, new SessionOptions { MyCall = Callsign.Parse("M0LTE-1") });
-        await using var b = new SessionManager(_two.Transport, new SessionOptions { MyCall = Callsign.Parse("M0LTE-2") });
+        ISessionModePolicy policy = (ISessionModePolicy)_one.Transport;
+        policy.ExtendedConnect.Should().BeTrue();
+        policy.PreConnectXidNegotiatesSrej.Should().BeFalse();
+
+        ILinkAdvisor advice = (ILinkAdvisor)_one.Transport;
+        int bursts = 0;
+        int busyChanges = 0;
+        advice.BurstFinished += _ => Interlocked.Increment(ref bursts);
+        advice.BusyChanged += () => Interlocked.Increment(ref busyChanges);
+
+        await using var a = new SessionManager(_one.Transport, new SessionOptions { MyCall = Callsign.Parse("M0LTE-9") });
+        await using var b = new SessionManager(_two.Transport, new SessionOptions { MyCall = Callsign.Parse("M1ABC-2") });
         await a.StartAsync(TestContext.Current.CancellationToken);
         await b.StartAsync(TestContext.Current.CancellationToken);
         var incoming = new TaskCompletionSource<PacketSession>();
         b.SessionOpened += s => incoming.TrySetResult(s);
 
-        PacketSession outgoing = await a.ConnectAsync(Callsign.Parse("M0LTE-2"), TestContext.Current.CancellationToken);
+        PacketSession outgoing = await a.ConnectAsync(Callsign.Parse("M1ABC-2"), TestContext.Current.CancellationToken);
         outgoing.State.Should().Be(LinkState.Connected);
         PacketSession theirs = await incoming.Task.WaitAsync(Patience, TestContext.Current.CancellationToken);
 
-        (int K, TimeSpan T1V)? applied = _one.AppliedOfdmTuningFor("M0LTE-1", "M0LTE-2");
+        (int K, TimeSpan T1V)? applied = _one.AppliedOfdmTuningFor("M0LTE-9", "M1ABC-2");
         applied.Should().NotBeNull("the connected session is tuned from the modem's link state");
-        Ax25Session? link = a.SessionFor(Callsign.Parse("M0LTE-2"));
+        Ax25Session? link = a.SessionFor(Callsign.Parse("M1ABC-2"));
         link.Should().NotBeNull();
         link!.Context.K.Should().Be(applied!.Value.K);
         link.Context.T1V.Should().Be(applied.Value.T1V);
@@ -151,7 +198,9 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
                 line.TrySetResult(l.Text);
             }
         };
-        outgoing.Send("73 de M0LTE-1");
-        (await line.Task.WaitAsync(Patience, TestContext.Current.CancellationToken)).Should().Be("73 de M0LTE-1");
+        outgoing.Send("73 de M0LTE-9");
+        (await line.Task.WaitAsync(Patience, TestContext.Current.CancellationToken)).Should().Be("73 de M0LTE-9");
+        Volatile.Read(ref bursts).Should().BeGreaterThan(0, "received bursts are reported to the listener as advice");
+        Volatile.Read(ref busyChanges).Should().BeGreaterThan(0);
     }
 }

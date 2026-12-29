@@ -69,6 +69,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool _startAgain;
     private volatile bool _transmittingNow;
     private int _generation;
+    private int _modeChange;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLive))]
@@ -95,7 +96,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [ObservableProperty]
     private double _spanHz = 3000;
 
-    private static readonly Dictionary<string, (double LowHz, double HighHz)?> MeasuredBands = [];
+    private static readonly Dictionary<(string Mode, double? CentreHz), (double LowHz, double HighHz)?> MeasuredBands = [];
 
     [ObservableProperty]
     private bool _levelsAvailable;
@@ -584,7 +585,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         if (_station is { } station && station.Mode != value.Mode)
         {
-            _ = SetModeAsync(station, value.Mode);
+            int change = Interlocked.Increment(ref _modeChange);
+            _ = SetModeAsync(station, value.Mode, change);
             _ = _simulation?.SetModeAsync(value.Mode);
         }
     }
@@ -662,16 +664,22 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Sessions.Console.Note("beacon sent");
     }
 
-    private async Task SetModeAsync(SoundModemStation station, string mode)
+    private async Task SetModeAsync(SoundModemStation station, string mode, int change)
     {
         try
         {
             await station.SetModeAsync(mode);
-            StatusText = $"{InterfaceName} - {mode} - {Settings.MyCall}";
+            if (ReferenceEquals(_station, station) && change == Volatile.Read(ref _modeChange))
+            {
+                StatusText = $"{InterfaceName} - {station.Mode} - {Settings.MyCall}";
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
-            Sessions.Console.Note("mode not changed: " + ex.Message);
+            if (ex is not ObjectDisposedException)
+            {
+                Sessions.Console.Note("mode not changed: " + ex.Message);
+            }
         }
     }
 
@@ -681,6 +689,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         double high;
         double centre;
         var marks = new List<double>();
+        double? requestedCentre = ModemCatalog.AcceptsCentreFrequency(mode) ? Settings.Modem.CentreFrequencyHz : null;
         if (string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal))
         {
             // The station holds its bursts under the cap; with no cap show a nominal 16 kHz view.
@@ -691,21 +700,21 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             high = bandwidthKhz * 1000;
             centre = (low + high) / 2;
         }
-        else if (MeasureBand(mode) is { } band)
+        else if (MeasureBand(mode, requestedCentre) is { } band)
         {
             low = band.LowHz;
             high = band.HighHz;
             centre = (low + high) / 2;
             if (mode.StartsWith("afsk1200", StringComparison.Ordinal))
             {
-                double toneCentre = ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
+                double toneCentre = requestedCentre ?? ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
                 marks.Add(toneCentre - 500);
                 marks.Add(toneCentre + 500);
             }
         }
         else
         {
-            centre = ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
+            centre = requestedCentre ?? ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
             if (mode.StartsWith("afsk1200", StringComparison.Ordinal))
             {
                 low = centre - 800;
@@ -725,11 +734,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         SpanHz = Math.Max(Settings.Ui.SpanHz, Math.Ceiling(high / 500.0) * 500);
     }
 
-    private static (double LowHz, double HighHz)? MeasureBand(string mode)
+    private static (double LowHz, double HighHz)? MeasureBand(string mode, double? centreHz)
     {
+        (string Mode, double? CentreHz) key = (mode, centreHz);
         lock (MeasuredBands)
         {
-            if (MeasuredBands.TryGetValue(mode, out (double LowHz, double HighHz)? known))
+            if (MeasuredBands.TryGetValue(key, out (double LowHz, double HighHz)? known))
             {
                 return known;
             }
@@ -739,7 +749,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             int rate = ModemCatalog.DspRateFor(mode);
-            IModem modem = ModemCatalog.Create(mode, rate, _ => { });
+            IModem modem = ModemCatalog.Create(mode, rate, _ => { }, new ModemOptions(CentreFrequencyHz: centreHz));
             if (ModemBandProbe.TryMeasure(modem, rate, out double low, out double high) && high > low)
             {
                 measured = (low, high);
@@ -752,7 +762,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         lock (MeasuredBands)
         {
-            MeasuredBands[mode] = measured;
+            MeasuredBands[key] = measured;
         }
 
         return measured;

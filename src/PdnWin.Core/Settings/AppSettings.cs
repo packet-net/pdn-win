@@ -47,8 +47,9 @@ public sealed record AppSettings
     /// <summary>
     /// Whether a running station has to be restarted to go from these settings to
     /// <paramref name="next"/>. It is opened with the callsign and the interface, so a change to
-    /// either means starting again, and dropping any connected sessions. Everything else is taken
-    /// on the air as it runs: the mode, TXDELAY and TXTAIL, the session options and the beacon.
+    /// either means starting again, and dropping any connected sessions. The OFDM-FM bandwidth
+    /// cap is fixed when its pipeline is built too. Everything else is taken on the air as it
+    /// runs: the mode, TXDELAY and TXTAIL, the session options and the beacon.
     /// The levels are set as they change, and the name is only for display.
     /// </summary>
     public bool NeedsRestartFor(AppSettings next)
@@ -57,7 +58,9 @@ public sealed record AppSettings
         return !string.Equals(MyCall, next.MyCall, StringComparison.OrdinalIgnoreCase)
             || Opened(Interface) != Opened(next.Interface)
             || Modem.CentreFrequencyHz != next.Modem.CentreFrequencyHz
-            || Modem.OfdmFmBandwidthKhz != next.Modem.OfdmFmBandwidthKhz;
+            || ((string.Equals(Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal)
+                    || string.Equals(next.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
+                && Modem.OfdmFmBandwidthKhz != next.Modem.OfdmFmBandwidthKhz);
 
         static InterfaceSettings Opened(InterfaceSettings i) => i with { Name = null, CaptureLevelDb = null, RenderLevelDb = null };
     }
@@ -120,7 +123,7 @@ public sealed record ModemSettings
     public int OfdmFmBandwidthKhz
     {
         get;
-        init => field = value <= 0 ? 0 : Math.Max(value, 9);
+        init => field = value < 0 ? 11 : value == 0 ? 0 : Math.Max(value, 9);
     } = 11;
 
     /// <summary>

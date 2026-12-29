@@ -266,7 +266,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             Modem = _original.Modem with
             {
                 Mode = Mode,
-                OfdmFmBandwidthKhz = Math.Max(OfdmFmBandwidthKhz, 0),
+                OfdmFmBandwidthKhz = OfdmFmBandwidthKhz,
                 ChannelAccess = new ChannelAccess(TxDelayMs: Math.Clamp(TxDelayMs, 10, 2550), TxTailMs: Math.Clamp(TxTailMs, 0, 2550)),
             },
             Sessions = _original.Sessions with

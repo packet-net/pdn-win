@@ -4,6 +4,7 @@ using PdnWin.Core.Stations.SoundModem;
 
 namespace PdnWin.Core.Tests;
 
+[Collection("audio")]
 public class OfdmFmOptionTests
 {
     [Fact]

@@ -13,6 +13,7 @@ internal sealed class OfdmFmSessionTuning : IDisposable
 {
     private readonly OfdmFmLinkTuning _tuning;
     private readonly HashSet<Ax25Session> _attached = [];
+    private readonly HashSet<Ax25Session> _pendingRetune = [];
     private readonly Dictionary<Ax25Session, bool> _retuneAtEndOfTransition = [];
     private readonly Lock _gate = new();
     private bool _disposed;
@@ -24,9 +25,9 @@ internal sealed class OfdmFmSessionTuning : IDisposable
     }
 
     /// <summary>
-    /// The listener's ConfigureSession hook: attaches a freshly built session, retunes it if it
-    /// is already live (a mode change on a running station keeps its sessions), and notes that a
-    /// connect transition must retune once it has finished.
+    /// The listener's ConfigureSession hook: attaches a freshly built session. A session that is
+    /// already live is marked for retuning at its next transition on its own stack thread, not
+    /// from the caller's thread.
     /// </summary>
     public void ConfigureSession(Ax25Session session)
     {
@@ -40,11 +41,34 @@ internal sealed class OfdmFmSessionTuning : IDisposable
 
             _tuning.Attach(session);
             _attached.Add(session);
+            if (!string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
+            {
+                _pendingRetune.Add(session);
+            }
         }
+    }
 
-        if (!string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
+    /// <summary>
+    /// Attaches a session that was built while another mode was running, so a mode change to
+    /// OFDM-FM keeps it. Its next transition on the stack thread applies the tuning; nothing is
+    /// written to its context from the mode-switching thread.
+    /// </summary>
+    public void AttachExisting(Ax25Session session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (_gate)
         {
-            Retune(session);
+            if (_disposed)
+            {
+                return;
+            }
+
+            _tuning.Attach(session);
+            _attached.Add(session);
+            if (!string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
+            {
+                _pendingRetune.Add(session);
+            }
         }
     }
 
@@ -105,6 +129,11 @@ internal sealed class OfdmFmSessionTuning : IDisposable
                 return;
             }
 
+            if (_pendingRetune.Remove(session))
+            {
+                retune = true;
+            }
+
             if (IsDialStep(session, transition))
             {
                 // A dial on a new or cached session gets the modem's first-contact window and
@@ -146,6 +175,7 @@ internal sealed class OfdmFmSessionTuning : IDisposable
             }
 
             _attached.Clear();
+            _pendingRetune.Clear();
             _retuneAtEndOfTransition.Clear();
             return sessions;
         }
@@ -168,6 +198,7 @@ internal sealed class OfdmFmSessionTuning : IDisposable
             }
 
             _attached.Clear();
+            _pendingRetune.Clear();
             _retuneAtEndOfTransition.Clear();
         }
     }
@@ -187,6 +218,7 @@ internal sealed class OfdmFmSessionTuning : IDisposable
     private void ForgetLocked(Ax25Session session)
     {
         _attached.Remove(session);
+        _pendingRetune.Remove(session);
         _retuneAtEndOfTransition.Remove(session);
         _tuning.Detach(session);
     }

@@ -71,12 +71,16 @@ public class AppSettingsTests
         (new AppSettings().Modem with { OfdmFmBandwidthKhz = 16 }).OfdmFmBandwidthKhz.Should().Be(16);
         (new AppSettings().Modem with { OfdmFmBandwidthKhz = 0 }).OfdmFmBandwidthKhz.Should().Be(0, "0 leaves it uncapped");
         (new AppSettings().Modem with { OfdmFmBandwidthKhz = 5 }).OfdmFmBandwidthKhz.Should().Be(9);
+        (new AppSettings().Modem with { OfdmFmBandwidthKhz = -5 }).OfdmFmBandwidthKhz.Should().Be(11, "a negative value falls back to the safe default, not uncapped");
     }
 
     [Fact]
-    public void Changing_the_ofdm_fm_bandwidth_cap_restarts_the_station()
+    public void Changing_the_ofdm_fm_bandwidth_cap_restarts_the_station_only_for_ofdm_fm()
     {
-        OnAir.NeedsRestartFor(OnAir with { Modem = OnAir.Modem with { OfdmFmBandwidthKhz = 16 } }).Should().BeTrue();
-        OnAir.NeedsRestartFor(OnAir with { Modem = OnAir.Modem with { OfdmFmBandwidthKhz = 0 } }).Should().BeTrue();
+        AppSettings ofdm = OnAir with { Modem = OnAir.Modem with { Mode = "ofdm-fm" } };
+        ofdm.NeedsRestartFor(ofdm with { Modem = ofdm.Modem with { OfdmFmBandwidthKhz = 16 } }).Should().BeTrue();
+        ofdm.NeedsRestartFor(ofdm with { Modem = ofdm.Modem with { OfdmFmBandwidthKhz = 0 } }).Should().BeTrue();
+        AppSettings afsk = OnAir with { Modem = OnAir.Modem with { Mode = "afsk1200" } };
+        afsk.NeedsRestartFor(afsk with { Modem = afsk.Modem with { OfdmFmBandwidthKhz = 16 } }).Should().BeFalse("the cap is ignored by catalogue modes");
     }
 }
