@@ -2,23 +2,42 @@ using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using M0LTE.Dsp;
 using M0LTE.Radio.Audio;
+using Packet.Ax25.ModemHost;
+using Packet.Ax25.OfdmFm;
+using Packet.Ax25.Sdl;
+using Packet.Ax25.Session;
 using Packet.Ax25.Transport;
+using Packet.ModemHost;
 using Packet.SoundModem.Audio;
 using Packet.SoundModem.CarrierSense;
 using Packet.SoundModem.Channel;
 using Packet.SoundModem.Dsp;
 using Packet.SoundModem.Modems;
+using Packet.SoundModem.Modems.OfdmFmStation;
+using PdnWin.Core.Sessions;
+using OfdmFmLinkTuning = Packet.Ax25.OfdmFm.OfdmFmLinkTuning;
 
 namespace PdnWin.Core.Stations.SoundModem;
 
 /// <summary>What a <see cref="SoundModemStation"/> runs.</summary>
 public sealed record SoundModemStationOptions
 {
-    /// <summary>The modem mode, one of <see cref="ModemCatalog.KnownModes"/>.</summary>
+    /// <summary>The modem mode, one of <see cref="FmModes.Names"/> or a catalogue mode.</summary>
     public required string Mode { get; init; }
 
     /// <summary>The modem's audio centre, for the modes that take one; null for the default.</summary>
     public double? CentreFrequencyHz { get; init; }
+
+    /// <summary>The station's callsign, for modes that identify themselves on air (OFDM-FM).</summary>
+    public string? Callsign { get; init; }
+
+    /// <summary>OFDM-FM's occupied-bandwidth cap in kHz (11 for a 12.5 kHz channel, 16 for 25 kHz);
+    /// null leaves it uncapped. Ignored by the other modes.</summary>
+    public double? OccupiedBandwidthKhz { get; init; } = 11;
+
+    /// <summary>Where the station keeps state that outlives a restart (the OFDM-FM identification
+    /// time); null keeps none.</summary>
+    public string? StateDirectory { get; init; }
 
     /// <summary>Channel access parameters.</summary>
     public ChannelAccess ChannelAccess { get; init; } = new();
@@ -26,7 +45,7 @@ public sealed record SoundModemStationOptions
     /// <summary>Waterfall lines per second. Must divide both DSP rates (12 and 48 kHz).</summary>
     public int WaterfallLinesPerSecond { get; init; } = 30;
 
-    /// <summary>The modes to offer; null offers the whole catalogue.</summary>
+    /// <summary>The modes to offer; null offers the whole FM list.</summary>
     public IReadOnlyList<string>? Modes { get; init; }
 
     /// <summary>The longest a transmit test may run.</summary>
@@ -55,6 +74,13 @@ public sealed record SoundModemStationOptions
 public sealed class SoundModemStation :
     IStationDevice, ISpectrumFeature, IInputLevelFeature, IModeFeature, ITxTestFeature, IChannelAccessFeature
 {
+    private const int OfdmFmDspRate = 48000;
+
+    /// <summary>What the operator is told when OFDM-FM is put on the air.</summary>
+    public const string OfdmFmGuidance =
+        "ofdm-fm: the modem owns channel access; TXDELAY, persistence and slot time do not apply (TXTAIL is kept). "
+        + "Keep the squelch open and set the receiver hiss to about -24 dBFS rms with the Levels helper.";
+
     /// <summary>How long one of our frames must have waited for the channel to be shown as held.</summary>
     private static readonly TimeSpan HoldWorthShowing = TimeSpan.FromSeconds(1);
 
@@ -69,12 +95,24 @@ public sealed class SoundModemStation :
     private readonly int _waterfallLinesPerSecond;
     private readonly double _maxTxTestSeconds;
     private readonly IReadOnlyList<string> _modes;
+    private readonly string? _callsign;
+    private readonly string? _stateDirectory;
+    private readonly ReaderWriterLockSlim _pipelineUse = new(LockRecursionPolicy.NoRecursion);
+    private readonly Lock _sessionGate = new();
+    private readonly List<WeakReference<Ax25Session>> _observedSessions = [];
+    private readonly ConditionalWeakTable<Ax25Session, object> _subscribedSessions = [];
+    private readonly List<(WeakReference<Ax25Session> Session, SessionDefaults Defaults)> _pendingRestore = [];
+    private readonly SemaphoreSlim _modeSwitch = new(1, 1);
+    private OfdmFmSessionTuning? _sessionTuning;
+    private int _ofdmLowLevelNoticed;
+    private int _ofdmLowLevelRun;
 
     // Carrier sense from the shape of the receiver's audio, fed at the card's rate. See Build.
     private readonly FmShapeBusyDetector? _carrierSense;
     private volatile Pipeline _pipeline;
     private ChannelAccess _access;
     private double? _centre;
+    private double? _occupiedBandwidthKhz;
     private CancellationTokenSource? _txTest;
     private bool _disposed;
 
@@ -89,12 +127,16 @@ public sealed class SoundModemStation :
         _centre = options.CentreFrequencyHz;
         _waterfallLinesPerSecond = options.WaterfallLinesPerSecond;
         _maxTxTestSeconds = options.MaxTxTestSeconds;
-        _modes = options.Modes ?? ModemCatalog.KnownModes;
-        _meter = new InputLevelMeter(_time);
+        _modes = options.Modes ?? FmModes.Names;
+        _callsign = options.Callsign;
+        _occupiedBandwidthKhz = options.OccupiedBandwidthKhz;
+        _stateDirectory = options.StateDirectory;
         _transport = new StationTransport(this);
         int cardRate = card.Input.SampleRate;
         _carrierSense = cardRate >= FmShapeBusyDetector.MinimumSampleRate ? new FmShapeBusyDetector(cardRate) : null;
         _pipeline = Build(options.Mode);
+        _meter = new InputLevelMeter(_time);
+        Activate(_pipeline);
 
         _rxPump = new Thread(ReceivePump) { IsBackground = true, Name = "soundmodem-rx" };
         _rxPump.Start();
@@ -152,39 +194,143 @@ public sealed class SoundModemStation :
     public async Task SetModeAsync(string mode, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(mode);
-        if (!ModemCatalog.IsKnown(mode))
+        if (!IsSupportedMode(mode))
         {
             throw new ArgumentException($"unknown mode '{mode}'", nameof(mode));
         }
 
-        Pipeline old;
-        lock (_gate)
+        await _modeSwitch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (string.Equals(_pipeline.Mode, mode, StringComparison.OrdinalIgnoreCase))
+            Pipeline old;
+            Pipeline next;
+            lock (_gate)
+            {
+                if (_disposed || string.Equals(_pipeline.Mode, mode, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                old = _pipeline;
+                next = Build(mode);
+                _pipeline = next;
+            }
+
+            _transport.SetOfdmBackend(next.OfdmBackend);
+
+            // Quiesce the old pipeline before detaching or resetting any session's tuning, so an
+            // old host link-state event cannot write over the reset, then stop its transmitter
+            // and only then attach the sessions to the new tuning (which retunes each session on
+            // its own stack thread at its next transition).
+            old.ReceiveEnd.Cancel();
+            _pipelineUse.EnterWriteLock();
+            _pipelineUse.ExitWriteLock();
+            await old.StopTransmitterAsync().ConfigureAwait(false);
+            lock (_gate)
+            {
+                ActivateSessions(next);
+            }
+
+            await old.DisposeResourcesAsync().ConfigureAwait(false);
+            Notice?.Invoke(new StationNotice(NoticeLevel.Info, $"mode {mode}, {DspRate} Hz DSP"));
+            if (string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal))
+            {
+                Notice?.Invoke(new StationNotice(NoticeLevel.Info, OfdmFmGuidance));
+            }
+        }
+        finally
+        {
+            _modeSwitch.Release();
+        }
+    }
+
+    /// <summary>Sets OFDM-FM's occupied-bandwidth cap, rebuilding the OFDM-FM pipeline if it is
+    /// already running. The cap is ignored by the other modes but kept for a later switch.</summary>
+    public async Task SetOccupiedBandwidthAsync(double? khz, CancellationToken cancellationToken = default)
+    {
+        ValidateOccupiedBandwidth(khz);
+        await _modeSwitch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Pipeline? old = null;
+            Pipeline? next = null;
+            lock (_gate)
+            {
+                if (_disposed || _occupiedBandwidthKhz == khz)
+                {
+                    return;
+                }
+
+                _occupiedBandwidthKhz = khz;
+                if (string.Equals(_pipeline.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
+                {
+                    old = _pipeline;
+                    next = Build(_pipeline.Mode);
+                    _pipeline = next;
+                }
+            }
+
+            if (old is null || next is null)
             {
                 return;
             }
 
-            old = _pipeline;
-            _pipeline = Build(mode);
-        }
+            _transport.SetOfdmBackend(next.OfdmBackend);
+            old.ReceiveEnd.Cancel();
+            _pipelineUse.EnterWriteLock();
+            _pipelineUse.ExitWriteLock();
+            await old.StopTransmitterAsync().ConfigureAwait(false);
+            lock (_gate)
+            {
+                ActivateSessions(next);
+            }
 
-        await old.StopAsync().ConfigureAwait(false);
-        Notice?.Invoke(new StationNotice(NoticeLevel.Info, $"mode {mode}, {DspRate} Hz DSP"));
+            await old.DisposeResourcesAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _modeSwitch.Release();
+        }
     }
 
     /// <summary>Moves the modem's audio centre (modes that take one), rebuilding the pipeline.</summary>
     public async Task SetCentreFrequencyAsync(double? hz)
     {
-        Pipeline old;
-        lock (_gate)
+        await _modeSwitch.WaitAsync().ConfigureAwait(false);
+        try
         {
-            _centre = hz;
-            old = _pipeline;
-            _pipeline = Build(old.Mode);
-        }
+            Pipeline old;
+            Pipeline next;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
 
-        await old.StopAsync().ConfigureAwait(false);
+                _centre = hz;
+                old = _pipeline;
+                next = Build(old.Mode);
+                _pipeline = next;
+            }
+
+            _transport.SetOfdmBackend(next.OfdmBackend);
+
+            old.ReceiveEnd.Cancel();
+            _pipelineUse.EnterWriteLock();
+            _pipelineUse.ExitWriteLock();
+            await old.StopTransmitterAsync().ConfigureAwait(false);
+            lock (_gate)
+            {
+                ActivateSessions(next);
+            }
+
+            await old.DisposeResourcesAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _modeSwitch.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -223,8 +369,11 @@ public sealed class SoundModemStation :
                 ? [TestTone.TwoToneLowHz, TestTone.TwoToneHighHz]
                 : [Math.Clamp(request.ToneHz, 50, rate / 2.0 - 50)];
 
-            // The level a modem's frames go out at, so what is measured is what data gets.
-            var tone = new TestTone(tones, peakAmplitude: 0.8, rate, seconds);
+            // The level a modem's frames go out at, so what is measured is what data gets. OFDM-FM
+            // bursts peak at 0.95, higher than the 0.8 of the catalogue modems, so its test tone
+            // uses the same peak or the Bessel null would set its deviation low.
+            double peak = pipeline.OfdmBackend is not null ? 0.95 : 0.8;
+            var tone = new TestTone(tones, peakAmplitude: peak, rate, seconds);
             Notice?.Invoke(new StationNotice(NoticeLevel.Info,
                 $"tx test: {(request.TwoTone ? "two-tone 700+1900 Hz" : $"one tone {tones[0]:0} Hz")}, {seconds:0.0} s"));
             await pipeline.Channel.EnqueueTransmit(
@@ -264,26 +413,139 @@ public sealed class SoundModemStation :
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        await _modeSwitch.WaitAsync().ConfigureAwait(false);
+        try
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            await _stopping.CancelAsync().ConfigureAwait(false);
+            _inbound.Writer.TryComplete();
+
+            // Stop the transmitter (which unkeys) while the channel and card are still alive, then
+            // close the card and join the receive thread before disposing a pipeline the receive
+            // thread could still be feeding. Every later step runs even if one throws.
+            Pipeline pipeline = _pipeline;
+            try
+            {
+                try
+                {
+                    pipeline.ReceiveEnd.Cancel();
+                    await pipeline.StopTransmitterAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    try
+                    {
+                        _card.Dispose();
+                    }
+                    finally
+                    {
+                        _rxPump.Join(TimeSpan.FromSeconds(2));
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    _pipelineUse.EnterWriteLock();
+                    _pipelineUse.ExitWriteLock();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                try
+                {
+                    lock (_gate)
+                    {
+                        SwitchSessionTuning(null);
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        _transport.SetOfdmBackend(null);
+                        UnsubscribeSessions();
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            await pipeline.DisposeResourcesAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _stopping.Dispose();
+                        }
+                    }
+                }
+            }
+
+            // _pipelineUse is deliberately left undisposed: a late transport Send may be about to
+            // enter its read lock, and a disposed lock would turn that racing call into an error.
         }
+        finally
+        {
+            _modeSwitch.Release();
+        }
+    }
 
-        _disposed = true;
-        await _stopping.CancelAsync().ConfigureAwait(false);
-        _inbound.Writer.TryComplete();
-        await _pipeline.StopAsync().ConfigureAwait(false);
+    internal double? OccupiedBandwidthKhz => _occupiedBandwidthKhz;
 
-        // Closing the card ends a Read the pump may be blocked in.
-        _card.Dispose();
-        _rxPump.Join(TimeSpan.FromSeconds(2));
-        _stopping.Dispose();
+    internal (int K, TimeSpan T1V)? AppliedOfdmTuningFor(string local, string remote)
+    {
+        var applied = _pipeline.OfdmBackend?.Tuning.TuningFor(local, remote);
+        return applied is { } tuning ? (tuning.K, tuning.T1V) : null;
+    }
+
+    private string? OfdmIdentity() =>
+        _callsign is { Length: > 0 } call && Packet.Core.Callsign.TryParse(call, out Packet.Core.Callsign parsed)
+            ? parsed.Base
+            : _callsign;
+
+    private static void ValidateOccupiedBandwidth(double? khz)
+    {
+        if (khz is { } cap && (!double.IsFinite(cap) || cap < M0LTE.OfdmFm.Station.MinimumOccupiedBandwidthKhz))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(khz),
+                $"OFDM-FM occupied bandwidth must be at least {M0LTE.OfdmFm.Station.MinimumOccupiedBandwidthKhz:0.0} kHz");
+        }
+    }
+
+    private static bool IsSupportedMode(string mode) =>
+        string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal) || ModemCatalog.IsKnown(mode);
+
+    private void Activate(Pipeline pipeline)
+    {
+        ActivateSessions(pipeline);
+        _transport.SetOfdmBackend(pipeline.OfdmBackend);
+    }
+
+    private void ActivateSessions(Pipeline pipeline)
+    {
+        Interlocked.Exchange(ref _ofdmLowLevelNoticed, 0);
+        Interlocked.Exchange(ref _ofdmLowLevelRun, 0);
+        SwitchSessionTuning(pipeline.OfdmBackend?.Sessions);
     }
 
     private Pipeline Build(string mode)
     {
         string name = mode.ToLowerInvariant();
-        int dspRate = ModemCatalog.DspRateFor(name);
+        bool ofdmFm = string.Equals(name, FmModes.OfdmFm, StringComparison.Ordinal);
+        if (!ofdmFm && !ModemCatalog.IsKnown(name))
+        {
+            throw new ArgumentException($"unknown mode '{mode}'", nameof(mode));
+        }
+
+        // OFDM-FM is a station of its own, not an IModem: the modem fixes 48 kHz for it.
+        int dspRate = ofdmFm ? OfdmFmDspRate : ModemCatalog.DspRateFor(name);
         int cardRate = _card.Input.SampleRate;
         if (cardRate % dspRate != 0 || _card.Output.SampleRate != cardRate)
         {
@@ -301,35 +563,129 @@ public sealed class SoundModemStation :
         // opinion (warming up, a dead or an additive path) the energy detector still answers.
         var channel = new SoundModemChannel(dspRate, _time, channelBusySource: _carrierSense, audioFallback: _carrierSense is null);
         Apply(channel.Csma, _access);
-        double? centre = ModemCatalog.AcceptsCentreFrequency(name) ? _centre : null;
-        channel.AddModem(0, sink => ModemCatalog.Create(name, dspRate, sink, new ModemOptions(CentreFrequencyHz: centre)));
 
-        channel.FrameReceived += (_, frame) =>
-            _inbound.Writer.TryWrite(new Ax25InboundFrame(frame, 0, _time.GetUtcNow()));
-        channel.FrameReceivedWithQuality += (_, frame, quality) =>
-            FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Received, frame, Describe(quality)));
-        channel.FrameTransmittedWithReport += (_, frame, report) =>
-            FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame, Hold: Held(report)));
-        channel.TransmittingChanged += keyed => TransmittingChanged?.Invoke(keyed);
-        channel.PttFailed += ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
-        channel.TransmitRejected += (_, _, ex) =>
-            Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
-
-        // Cards commonly refuse 12 kHz, and WASAPI converts badly if asked to, so the card runs
-        // at its own rate and the modem's audio is upsampled on the way out. The upsampler is
-        // never disposed: it would dispose the card's output, which outlives any one mode.
-        IAudioOutput output = cardRate == dspRate ? _card.Output : new UpsamplingAudioOutput(_card.Output, dspRate);
+        OfdmFmStationHost? ofdmHost = null;
+        OfdmFmLinkTuning? ofdmTuning = null;
+        ModemFramePort? ofdmPort = null;
+        ModemAx25Transport? ofdmFrames = null;
+        OfdmFmBackend? ofdmBackend = null;
         var stop = new CancellationTokenSource();
-        Task transmitter = RunTransmitterAsync(channel, output, stop.Token);
+        var receiveEnd = new CancellationTokenSource();
+        try
+        {
+            if (ofdmFm)
+            {
+                ValidateOccupiedBandwidth(_occupiedBandwidthKhz);
+                // The transmitter identifier is the licence callsign, not an AX.25 address: the
+                // node strips the SSID for OFDM-FM too, and the identification note is keyed on
+                // the base callsign so changing SSID does not force a fresh identification.
+                string? identity = OfdmIdentity();
+                IdentificationNote? note = null;
+                if (identity is not null && !string.IsNullOrWhiteSpace(_stateDirectory))
+                {
+                    string path = Path.Combine(_stateDirectory!, "ofdm-fm", IdentificationNote.FileName(identity, _card.Name));
+                    note = new IdentificationNote(
+                        path, _time, line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line)));
+                }
 
-        long lineBase = _pipeline?.Waterfall.NextLineIndex ?? 0;
-        WaterfallSource? waterfall = null;
-        waterfall = new WaterfallSource(dspRate, (index, line) =>
-            SpectrumLine?.Invoke(new SpectrumLine(lineBase + index, line, waterfall!.BinWidthHz, _waterfallLinesPerSecond)),
-            _waterfallLinesPerSecond);
+                ofdmHost = new OfdmFmStationHost(channel, new Random(), new OfdmFmStationHostOptions
+                {
+                    TimeProvider = _time,
+                    // In-band identification only: the app never keys unsolicited audible Morse.
+                    MorseIdentificationInterval = TimeSpan.Zero,
+                    LastIdentification = note?.Read(),
+                    OccupiedBandwidthKhz = _occupiedBandwidthKhz,
+                });
+                ofdmHost.Notice += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
+                if (note is not null)
+                {
+                    IdentificationNote identNote = note;
+                    ofdmHost.IdentificationStarted += when => _ = Task.Run(() => identNote.Write(when));
+                }
 
-        int factor = cardRate / dspRate;
-        return new Pipeline(name, channel, waterfall, factor > 1 ? new Decimator(cardRate, factor) : null, stop, transmitter);
+                if (identity is not null)
+                {
+                    IdentityResult result = ofdmHost.SetIdentity(identity);
+                    if (result != IdentityResult.Accepted)
+                    {
+                        throw new InvalidOperationException($"the OFDM-FM station refused the callsign \"{identity}\"");
+                    }
+                }
+
+                // The tuning goes before the frame port and the AX.25 transport, so the timer
+                // for a burst is set before the port's report of that burst completes a send the
+                // stack awaits.
+                ofdmTuning = OfdmFmLinkTuning.TryCreate(ofdmHost)
+                    ?? throw new InvalidOperationException("the OFDM-FM station does not state the capabilities the link tuning needs");
+                ofdmPort = ModemFramePort.Attach(ofdmHost);
+                ofdmFrames = new ModemAx25Transport(ofdmPort, ofdmHost, _time);
+                ofdmBackend = new OfdmFmBackend(
+                    ofdmHost, ofdmTuning, ofdmPort, ofdmFrames, _time, frame => FrameHeard?.Invoke(frame),
+                    ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "monitor: " + ex.Message)));
+                ofdmFrames.Warning += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
+            }
+            else
+            {
+                double? centre = ModemCatalog.AcceptsCentreFrequency(name) ? _centre : null;
+                channel.AddModem(0, sink => ModemCatalog.Create(name, dspRate, sink, new ModemOptions(CentreFrequencyHz: centre)));
+            }
+
+            channel.FrameReceived += (_, frame) =>
+                _inbound.Writer.TryWrite(new Ax25InboundFrame(frame, 0, _time.GetUtcNow()));
+            channel.FrameReceivedWithQuality += (_, frame, quality) =>
+                FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Received, frame, Describe(quality)));
+            channel.FrameTransmittedWithReport += (_, frame, report) =>
+                FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame, Hold: Held(report)));
+            channel.TransmittingChanged += keyed => TransmittingChanged?.Invoke(keyed);
+            channel.PttFailed += ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
+            channel.TransmitRejected += (_, _, ex) =>
+                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+
+            long lineBase = _pipeline?.Waterfall.NextLineIndex ?? 0;
+            WaterfallSource? waterfall = null;
+            waterfall = new WaterfallSource(dspRate, (index, line) =>
+                SpectrumLine?.Invoke(new SpectrumLine(lineBase + index, line, waterfall!.BinWidthHz, _waterfallLinesPerSecond)),
+                _waterfallLinesPerSecond);
+
+            // Cards commonly refuse 12 kHz, and WASAPI converts badly if asked to, so the card runs
+            // at its own rate and the modem's audio is upsampled on the way out. The upsampler is
+            // never disposed: it would dispose the card's output, which outlives any one mode.
+            IAudioOutput output = cardRate == dspRate ? _card.Output : new UpsamplingAudioOutput(_card.Output, dspRate);
+            Task transmitter = RunTransmitterAsync(channel, output, stop.Token);
+            int factor = cardRate / dspRate;
+            return new Pipeline(
+                name, channel, waterfall, factor > 1 ? new Decimator(cardRate, factor) : null,
+                stop, transmitter, ofdmBackend, receiveEnd);
+        }
+        catch
+        {
+            try
+            {
+                if (ofdmBackend is not null)
+                {
+                    ofdmBackend.Dispose();
+                }
+                else
+                {
+                    if (ofdmFrames is not null)
+                    {
+                        ofdmFrames.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    }
+
+                    ofdmPort?.Dispose();
+                    ofdmTuning?.Dispose();
+                    ofdmHost?.Dispose();
+                }
+            }
+            catch (Exception)
+            {
+                // Cleanup must not hide why the pipeline could not be built.
+            }
+
+            receiveEnd.Dispose();
+            stop.Dispose();
+            throw;
+        }
     }
 
     private async Task RunTransmitterAsync(SoundModemChannel channel, IAudioOutput output, CancellationToken stop)
@@ -397,31 +753,62 @@ public sealed class SoundModemStation :
                     return;
                 }
 
+                if (_stopping.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 ReadOnlySpan<float> raw = block.AsSpan(0, got);
                 _meter.AddCardSamples(raw);
                 _carrierSense?.Process(raw);
 
-                Pipeline pipeline = _pipeline;
-                ReadOnlySpan<float> audio = raw;
-                if (pipeline.Decimator is { } decimator)
+                _pipelineUse.EnterReadLock();
+                try
                 {
-                    int needed = decimator.MaxOutput(got);
-                    if (dsp.Length < needed)
+                    Pipeline pipeline = _pipeline;
+                    ReadOnlySpan<float> audio = raw;
+                    if (pipeline.Decimator is { } decimator)
                     {
-                        dsp = new float[needed];
+                        int needed = decimator.MaxOutput(got);
+                        if (dsp.Length < needed)
+                        {
+                            dsp = new float[needed];
+                        }
+
+                        int produced = decimator.Process(raw, dsp);
+                        audio = dsp.AsSpan(0, produced);
                     }
 
-                    int produced = decimator.Process(raw, dsp);
-                    audio = dsp.AsSpan(0, produced);
+                    _meter.Add(audio);
+                    pipeline.Waterfall.Process(audio);
+                    pipeline.Channel.ProcessReceive(audio);
                 }
-
-                _meter.Add(audio);
-                pipeline.Waterfall.Process(audio);
-                pipeline.Channel.ProcessReceive(audio);
+                finally
+                {
+                    _pipelineUse.ExitReadLock();
+                }
 
                 if (_meter.TryTake(out InputLevel level))
                 {
                     InputLevel?.Invoke(new LevelReading(level.PeakDbFs, level.RmsDbFs, level.Clipped));
+                    if (_pipeline.OfdmBackend is not null && level.RmsDbFs < ReceiveLevelSetter.MinimumUsableDbfs)
+                    {
+                        // Wait for three readings and only latch once a subscriber is present, so
+                        // a notice handler attached after construction cannot miss the one warning.
+                        Action<StationNotice>? notice = Notice;
+                        if (Interlocked.Increment(ref _ofdmLowLevelRun) >= 3
+                            && notice is not null
+                            && Interlocked.CompareExchange(ref _ofdmLowLevelNoticed, 1, 0) == 0)
+                        {
+                            notice(new StationNotice(NoticeLevel.Warning, string.Create(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                $"ofdm-fm: input is quiet ({level.RmsDbFs:0} dBFS rms): open the squelch and set the receiver hiss around -24 dBFS rms with the Levels helper, or carrier sense may not clear")));
+                        }
+                    }
+                    else if (level.RmsDbFs >= ReceiveLevelSetter.MinimumUsableDbfs)
+                    {
+                        Interlocked.Exchange(ref _ofdmLowLevelRun, 0);
+                    }
                 }
             }
         }
@@ -435,10 +822,223 @@ public sealed class SoundModemStation :
         }
     }
 
-    private Task Enqueue(ReadOnlyMemory<byte> ax25)
+    internal void ConfigureSession(Ax25Session session)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return _pipeline.Channel.EnqueueTransmit(0, ax25.ToArray());
+        ArgumentNullException.ThrowIfNull(session);
+        lock (_sessionGate)
+        {
+            if (_disposed || _subscribedSessions.TryGetValue(session, out _))
+            {
+                return;
+            }
+
+            _subscribedSessions.Add(session, new object());
+            _observedSessions.Add(new WeakReference<Ax25Session>(session));
+            session.DataLinkSignalEmitted += OnSessionSignal;
+            session.TransitionFired += OnSessionTransition;
+            _sessionTuning?.ConfigureSession(session);
+        }
+    }
+
+    private void OnSessionSignal(object? sender, DataLinkSignal signal)
+    {
+        if (sender is not Ax25Session session)
+        {
+            return;
+        }
+
+        lock (_sessionGate)
+        {
+            RestorePendingLocked(session);
+            _sessionTuning?.OnSignal(session, signal);
+        }
+    }
+
+    private void OnSessionTransition(object? sender, TransitionSpec transition)
+    {
+        if (sender is not Ax25Session session)
+        {
+            return;
+        }
+
+        lock (_sessionGate)
+        {
+            RestorePendingLocked(session);
+            _sessionTuning?.OnTransition(session, transition);
+        }
+    }
+
+    private void SwitchSessionTuning(OfdmFmSessionTuning? next)
+    {
+        OfdmFmSessionTuning? previous;
+        lock (_sessionGate)
+        {
+            previous = _sessionTuning;
+            if (ReferenceEquals(previous, next))
+            {
+                return;
+            }
+
+            IReadOnlyList<(Ax25Session Session, SessionDefaults? Defaults)> detached =
+                previous?.DetachAllWithOriginals() ?? [];
+            _sessionTuning = next;
+            if (next is null)
+            {
+                // Leaving OFDM-FM: the pre-OFDM-FM window and timers are restored on each
+                // session's own stack thread at its next signal or transition.
+                foreach ((Ax25Session session, SessionDefaults? defaults) in detached)
+                {
+                    if (defaults is { } original)
+                    {
+                        QueueRestoreLocked(session, original);
+                    }
+                }
+            }
+            else
+            {
+                var restored = detached.ToDictionary(d => d.Session, d => d.Defaults);
+                foreach (Ax25Session session in ObservedSessionsLocked())
+                {
+                    SessionDefaults? defaults = restored.TryGetValue(session, out SessionDefaults? previousDefaults)
+                        ? previousDefaults
+                        : TakeRestoreLocked(session);
+                    next.AttachExisting(session, defaults);
+                }
+            }
+        }
+
+        previous?.Dispose();
+    }
+
+    private void RestorePendingLocked(Ax25Session session)
+    {
+        if (TakeRestoreLocked(session) is { } defaults)
+        {
+            session.Context.K = defaults.K;
+            session.Context.Srt = defaults.Srt;
+            session.Context.T1V = defaults.T1V;
+        }
+    }
+
+    private void QueueRestoreLocked(Ax25Session session, SessionDefaults defaults)
+    {
+        for (int i = _pendingRestore.Count - 1; i >= 0; i--)
+        {
+            if (!_pendingRestore[i].Session.TryGetTarget(out Ax25Session? existing))
+            {
+                _pendingRestore.RemoveAt(i);
+            }
+            else if (ReferenceEquals(existing, session))
+            {
+                _pendingRestore.RemoveAt(i);
+            }
+        }
+
+        _pendingRestore.Add((new WeakReference<Ax25Session>(session), defaults));
+    }
+
+    private SessionDefaults? TakeRestoreLocked(Ax25Session session)
+    {
+        for (int i = _pendingRestore.Count - 1; i >= 0; i--)
+        {
+            if (!_pendingRestore[i].Session.TryGetTarget(out Ax25Session? target))
+            {
+                _pendingRestore.RemoveAt(i);
+            }
+            else if (ReferenceEquals(target, session))
+            {
+                SessionDefaults defaults = _pendingRestore[i].Defaults;
+                _pendingRestore.RemoveAt(i);
+                return defaults;
+            }
+        }
+
+        return null;
+    }
+
+    private void RestoreAllPendingLocked()
+    {
+        foreach ((WeakReference<Ax25Session> reference, SessionDefaults defaults) in _pendingRestore)
+        {
+            if (reference.TryGetTarget(out Ax25Session? session))
+            {
+                session.Context.K = defaults.K;
+                session.Context.Srt = defaults.Srt;
+                session.Context.T1V = defaults.T1V;
+            }
+        }
+
+        _pendingRestore.Clear();
+    }
+
+    private void UnsubscribeSessions()
+    {
+        lock (_sessionGate)
+        {
+            foreach (Ax25Session session in ObservedSessionsLocked())
+            {
+                session.DataLinkSignalEmitted -= OnSessionSignal;
+                session.TransitionFired -= OnSessionTransition;
+            }
+
+            RestoreAllPendingLocked();
+            _observedSessions.Clear();
+            _subscribedSessions.Clear();
+        }
+    }
+
+    // Call under _sessionGate. Sessions the listener has evicted are only weakly held here and
+    // are dropped as they are found, so a long-running station does not retain old peers.
+    private List<Ax25Session> ObservedSessionsLocked()
+    {
+        var live = new List<Ax25Session>(_observedSessions.Count);
+        for (int i = _observedSessions.Count - 1; i >= 0; i--)
+        {
+            if (_observedSessions[i].TryGetTarget(out Ax25Session? session))
+            {
+                live.Add(session);
+            }
+            else
+            {
+                _observedSessions.RemoveAt(i);
+            }
+        }
+
+        return live;
+    }
+
+    private async Task<TxCompletion> TrackOfdmFmCompletionAsync(OfdmFmBackend backend, Task<TxCompletion> sent, byte[] frame)
+    {
+        TxCompletion completion;
+        try
+        {
+            completion = await sent.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (backend.ShouldReportFailure(ex))
+            {
+                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+            }
+
+            throw;
+        }
+
+        // OFDM-FM's modem host is not a modem on the channel, so the channel's transmitted-frame
+        // report never fires for it; give the monitor the frame here instead. A byte-equal retry
+        // folded into one outstanding send completes its waiters together and reports once.
+        if (backend.ShouldReportTransmission(completion.Completed, frame))
+        {
+            FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame));
+        }
+
+        return completion;
+    }
+
+    private async Task<TxCompletion> NormalCompletionAsync(Task sent, DateTimeOffset queued)
+    {
+        await sent.ConfigureAwait(false);
+        return new TxCompletion(queued, _time.GetUtcNow());
     }
 
     private sealed record Pipeline(
@@ -447,29 +1047,198 @@ public sealed class SoundModemStation :
         WaterfallSource Waterfall,
         Decimator? Decimator,
         CancellationTokenSource Stop,
-        Task Transmitter)
+        Task Transmitter,
+        OfdmFmBackend? OfdmBackend,
+        CancellationTokenSource ReceiveEnd)
     {
-        public async Task StopAsync()
+        public async Task StopTransmitterAsync()
         {
             await Stop.CancelAsync().ConfigureAwait(false);
             await Transmitter.ConfigureAwait(false);
-            Stop.Dispose();
+        }
+
+        public async Task DisposeResourcesAsync()
+        {
+            ReceiveEnd.Cancel();
+            try
+            {
+                if (OfdmBackend is not null)
+                {
+                    await OfdmBackend.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // ReceiveEnd is not disposed: a receive iterator may be about to read its Token
+                // for the last time, and a disposed source would fault the listener's pump.
+                Stop.Dispose();
+            }
         }
     }
 
     /// <summary>
     /// The transport the session layer holds. The station's rather than a channel's, so it
-    /// outlives a mode change.
+    /// outlives a mode change. For OFDM-FM it forwards the library transport's link advice and
+    /// hands the listener's sessions to the current tuning.
     /// </summary>
-    private sealed class StationTransport(SoundModemStation station) : IAx25Transport, ICarrierSense, ITxCompletionTransport
+    private sealed class StationTransport(SoundModemStation station) :
+        IAx25Transport, ICarrierSense, ITxCompletionTransport, ILinkAdvisor, ISessionTuningHost, ISessionModePolicy
     {
+        private readonly Lock _adviceGate = new();
+        private OfdmFmBackend? _backend;
+        private Action? _busyChanged;
+        private Action<LinkBurstFinished>? _burstFinished;
+        private Action<LinkBurstNotDecoded>? _burstNotDecoded;
+        private Action<LinkAdvice>? _adviceChanged;
+
         public bool? ChannelBusy => station._disposed ? null : station.ChannelBusy;
+
+        public bool Busy => Volatile.Read(ref _backend)?.Frames.Busy ?? false;
+
+        public event Action? BusyChanged
+        {
+            add
+            {
+                lock (_adviceGate)
+                {
+                    _busyChanged += value;
+                }
+            }
+            remove
+            {
+                lock (_adviceGate)
+                {
+                    _busyChanged -= value;
+                }
+            }
+        }
+
+        public event Action<LinkBurstFinished>? BurstFinished
+        {
+            add
+            {
+                lock (_adviceGate)
+                {
+                    _burstFinished += value;
+                }
+            }
+            remove
+            {
+                lock (_adviceGate)
+                {
+                    _burstFinished -= value;
+                }
+            }
+        }
+
+        public event Action<LinkBurstNotDecoded>? BurstNotDecoded
+        {
+            add
+            {
+                lock (_adviceGate)
+                {
+                    _burstNotDecoded += value;
+                }
+            }
+            remove
+            {
+                lock (_adviceGate)
+                {
+                    _burstNotDecoded -= value;
+                }
+            }
+        }
+
+        public event Action<LinkAdvice>? AdviceChanged
+        {
+            add
+            {
+                lock (_adviceGate)
+                {
+                    _adviceChanged += value;
+                }
+            }
+            remove
+            {
+                lock (_adviceGate)
+                {
+                    _adviceChanged -= value;
+                }
+            }
+        }
+
+        public LinkAdvice? AdviceFor(string peer) => Volatile.Read(ref _backend)?.Frames.AdviceFor(peer);
+
+        void ISessionTuningHost.ConfigureSession(Ax25Session session) => station.ConfigureSession(session);
+
+        bool ISessionModePolicy.ExtendedConnect =>
+            string.Equals(station._pipeline.Mode, FmModes.OfdmFm, StringComparison.Ordinal);
+
+        bool ISessionModePolicy.PreConnectXidNegotiatesSrej =>
+            !string.Equals(station._pipeline.Mode, FmModes.OfdmFm, StringComparison.Ordinal);
+
+        public void SetOfdmBackend(OfdmFmBackend? backend)
+        {
+            Action? busyChanged = null;
+            lock (_adviceGate)
+            {
+                OfdmFmBackend? previous = _backend;
+                if (ReferenceEquals(previous, backend))
+                {
+                    return;
+                }
+
+                bool wasBusy = previous?.Frames.Busy ?? false;
+                if (previous is not null)
+                {
+                    previous.Frames.BusyChanged -= OnBackendBusyChanged;
+                    previous.Frames.BurstFinished -= OnBackendBurstFinished;
+                    previous.Frames.BurstNotDecoded -= OnBackendBurstNotDecoded;
+                    previous.Frames.AdviceChanged -= OnBackendAdviceChanged;
+                }
+
+                Volatile.Write(ref _backend, backend);
+                if (backend is not null)
+                {
+                    backend.Frames.BusyChanged += OnBackendBusyChanged;
+                    backend.Frames.BurstFinished += OnBackendBurstFinished;
+                    backend.Frames.BurstNotDecoded += OnBackendBurstNotDecoded;
+                    backend.Frames.AdviceChanged += OnBackendAdviceChanged;
+                }
+
+                if (wasBusy != (backend?.Frames.Busy ?? false))
+                {
+                    // The listener probes ILinkAdvisor once and re-applies its timer holds only
+                    // when BusyChanged fires, so a mode swap that changes Busy must announce it.
+                    busyChanged = _busyChanged;
+                }
+            }
+
+            busyChanged?.Invoke();
+        }
 
         public Task SendAsync(ReadOnlyMemory<byte> ax25, CancellationToken cancellationToken = default)
         {
-            // Queue and return: the CSMA and PTT machinery takes it from here, and failures are
-            // reported on the Notice event and on the completion-aware path.
-            _ = station.Enqueue(ax25).ContinueWith(
+            ObjectDisposedException.ThrowIf(station._disposed, this);
+            byte[] frame = ax25.ToArray();
+            Task sent;
+            station._pipelineUse.EnterReadLock();
+            try
+            {
+                OfdmFmBackend? backend = station._pipeline.OfdmBackend;
+                sent = backend is not null
+                    ? station.TrackOfdmFmCompletionAsync(backend,
+                        backend.Frames.SendAwaitingCompletionAsync(frame, cancellationToken: cancellationToken), frame)
+                    : station._pipeline.Channel.EnqueueTransmit(0, frame);
+            }
+            finally
+            {
+                station._pipelineUse.ExitReadLock();
+            }
+
+            // Queue and return: the CSMA, PTT and OFDM-FM host machinery takes it from here;
+            // failures are reported on the Notice event.
+            _ = sent.ContinueWith(
                 static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             return Task.CompletedTask;
         }
@@ -477,30 +1246,140 @@ public sealed class SoundModemStation :
         public async Task<TxCompletion> SendAwaitingCompletionAsync(
             ReadOnlyMemory<byte> ax25, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(station._disposed, this);
+            byte[] frame = ax25.ToArray();
             DateTimeOffset queued = station._time.GetUtcNow();
-            Task sent = station.Enqueue(ax25);
-            if (timeout is { } limit)
+            Task<TxCompletion> sent;
+            station._pipelineUse.EnterReadLock();
+            try
             {
-                await sent.WaitAsync(limit, station._time, cancellationToken).ConfigureAwait(false);
+                OfdmFmBackend? backend = station._pipeline.OfdmBackend;
+                sent = backend is not null
+                    ? station.TrackOfdmFmCompletionAsync(backend,
+                        backend.Frames.SendAwaitingCompletionAsync(frame, cancellationToken: cancellationToken), frame)
+                    : station.NormalCompletionAsync(station._pipeline.Channel.EnqueueTransmit(0, frame), queued);
             }
-            else
+            finally
             {
-                await sent.WaitAsync(cancellationToken).ConfigureAwait(false);
+                station._pipelineUse.ExitReadLock();
             }
 
-            return new TxCompletion(queued, station._time.GetUtcNow());
+            _ = sent.ContinueWith(
+                static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            return timeout is { } limit
+                ? await sent.WaitAsync(limit, station._time, cancellationToken).ConfigureAwait(false)
+                : await sent.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         public async IAsyncEnumerable<Ax25InboundFrame> ReceiveAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
-            await foreach (Ax25InboundFrame frame in station._inbound.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            while (!cancellationToken.IsCancellationRequested && !station._disposed)
             {
-                yield return frame;
+                while (station._inbound.Reader.TryRead(out Ax25InboundFrame pending))
+                {
+                    yield return pending;
+                }
+
+                Pipeline pipeline = station._pipeline;
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, pipeline.ReceiveEnd.Token);
+                IAsyncEnumerable<Ax25InboundFrame> source = pipeline.OfdmBackend is { } backend
+                    ? backend.Frames.ReceiveAsync(linked.Token)
+                    : station._inbound.Reader.ReadAllAsync(linked.Token);
+                bool ended = false;
+                await using (IAsyncEnumerator<Ax25InboundFrame> frames = source.GetAsyncEnumerator(linked.Token))
+                {
+                    while (true)
+                    {
+                        bool moved;
+                        try
+                        {
+                            moved = await frames.MoveNextAsync().ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (linked.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                        {
+                            break;
+                        }
+
+                        if (!moved)
+                        {
+                            ended = true;
+                            break;
+                        }
+
+                        yield return frames.Current;
+                        if (linked.IsCancellationRequested || !ReferenceEquals(pipeline, station._pipeline))
+                        {
+                            ended = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (cancellationToken.IsCancellationRequested || station._disposed)
+                {
+                    yield break;
+                }
+
+                if (!ended && ReferenceEquals(pipeline, station._pipeline) && !pipeline.ReceiveEnd.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        yield break;
+                    }
+                }
             }
         }
 
         // The station owns the channel and the card; the listener disposing its transport must
         // not tear the radio down under the waterfall.
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private void OnBackendBusyChanged()
+        {
+            Action? handler;
+            lock (_adviceGate)
+            {
+                handler = _busyChanged;
+            }
+
+            handler?.Invoke();
+        }
+
+        private void OnBackendBurstFinished(LinkBurstFinished burst)
+        {
+            Action<LinkBurstFinished>? handler;
+            lock (_adviceGate)
+            {
+                handler = _burstFinished;
+            }
+
+            handler?.Invoke(burst);
+        }
+
+        private void OnBackendBurstNotDecoded(LinkBurstNotDecoded notice)
+        {
+            Action<LinkBurstNotDecoded>? handler;
+            lock (_adviceGate)
+            {
+                handler = _burstNotDecoded;
+            }
+
+            handler?.Invoke(notice);
+        }
+
+        private void OnBackendAdviceChanged(LinkAdvice advice)
+        {
+            Action<LinkAdvice>? handler;
+            lock (_adviceGate)
+            {
+                handler = _adviceChanged;
+            }
+
+            handler?.Invoke(advice);
+        }
     }
 }

@@ -43,6 +43,7 @@ public sealed class SimulatedChannel : IAsyncDisposable
         _node = new SoundModemStation(nodeCard, new SoundModemStationOptions
         {
             Mode = mode,
+            Callsign = NodeCall.ToString(),
             ChannelAccess = new ChannelAccess(TxDelayMs: 250, Persistence: 127, SlotTimeMs: 60, TxTailMs: 30),
         });
         _sessions = new SessionManager(_node.Transport, new SessionOptions

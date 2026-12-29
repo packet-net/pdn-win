@@ -140,7 +140,7 @@
                             <TextBlock Text="Mode" Classes="label" Width="110" />
                             <ComboBox ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode}" Width="200" FontFamily="{StaticResource Mono}" />
                         </StackPanel>
-                        <StackPanel Orientation="Horizontal">
+                        <StackPanel Orientation="Horizontal" IsVisible="{Binding ChannelAccessApplies}">
                             <TextBlock Text="TXDELAY" Classes="label" Width="110" />
                             <TextBox Text="{Binding TxDelayMs}" Width="60" TextAlignment="Right" />
                             <TextBlock Text="ms" Classes="label" Margin="6,0,24,0" />
@@ -148,7 +148,20 @@
                             <TextBox Text="{Binding TxTailMs}" Width="50" TextAlignment="Right" />
                             <TextBlock Text="ms" Classes="label" Margin="6,0,0,0" />
                         </StackPanel>
-                        <TextBlock Classes="hint" Margin="110,0,0,0" Text="TXDELAY is keyup to data. Handhelds take longer to come up than mobiles; 400 ms is a safe start for a Quansheng. Persistence and slot time are the channel's, the same for every station on it, so they are fixed at the usual 63 and 100 ms." />
+                        <TextBlock Classes="hint" Margin="110,0,0,0" IsVisible="{Binding ChannelAccessApplies}" Text="TXDELAY is keyup to data. Handhelds take longer to come up than mobiles; 400 ms is a safe start for a Quansheng. Persistence and slot time are the channel's, the same for every station on it, so they are fixed at the usual 63 and 100 ms." />
+                        <StackPanel Orientation="Horizontal" IsVisible="{Binding IsOfdmFm}">
+                            <TextBlock Text="TXTAIL" Classes="label" Width="110" />
+                            <TextBox Text="{Binding TxTailMs}" Width="50" TextAlignment="Right" />
+                            <TextBlock Text="ms" Classes="label" Margin="6,0,0,0" />
+                        </StackPanel>
+                        <TextBlock Classes="hint" Margin="110,0,0,0" IsVisible="{Binding IsOfdmFm}" Text="OFDM-FM sets its own keyup lead-in and owns channel access, so TXDELAY, persistence and slot time do not apply; TXTAIL is kept after each burst." />
+                        <StackPanel Orientation="Horizontal" IsVisible="{Binding IsOfdmFm}">
+                            <TextBlock Text="OFDM-FM cap" Classes="label" Width="110" />
+                            <TextBox Text="{Binding OfdmFmBandwidthKhz}" Width="60" TextAlignment="Right"
+                                     AutomationProperties.Name="OFDM-FM occupied bandwidth" />
+                            <TextBlock Text="kHz" Classes="label" Margin="6,0,0,0" />
+                        </StackPanel>
+                        <TextBlock Classes="hint" Margin="110,0,0,0" IsVisible="{Binding IsOfdmFm}" Text="OFDM-FM only: the occupied bandwidth its bursts may not exceed. 11 kHz suits a 12.5 kHz channel, 16 kHz a 25 kHz channel; 0 leaves it uncapped." />
                     </StackPanel>
                 </Border>
 

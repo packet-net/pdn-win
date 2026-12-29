@@ -12,6 +12,8 @@
   <ItemGroup>
     <PackageReference Include="Packet.Core" />
     <PackageReference Include="Packet.Ax25" />
+    <PackageReference Include="Packet.Ax25.ModemHost" />
+    <PackageReference Include="Packet.Ax25.OfdmFm" />
     <PackageReference Include="pdn-soundmodem" Condition="'$(PdnSoundModemRoot)' == ''" />
     <ProjectReference Include="$(PdnSoundModemRoot)\src\Packet.SoundModem\Packet.SoundModem.csproj" Condition="'$(PdnSoundModemRoot)' != ''" />
   </ItemGroup>

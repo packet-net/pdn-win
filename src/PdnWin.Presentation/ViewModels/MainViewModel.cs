@@ -69,6 +69,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool _startAgain;
     private volatile bool _transmittingNow;
     private int _generation;
+    private string? _requestedMode;
+    private bool _modeSwitching;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLive))]
@@ -91,6 +93,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     [ObservableProperty]
     private double _modeCentreHz = 1700;
+
+    [ObservableProperty]
+    private double _spanHz = 3000;
+
+    private static readonly Dictionary<(string Mode, double? CentreHz), (double LowHz, double HighHz)?> MeasuredBands = [];
 
     [ObservableProperty]
     private bool _levelsAvailable;
@@ -173,6 +180,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         MyCall = Settings.MyCall;
         Modes = FmModes.All.Select(m => new ModeChoice(m.Mode, m.Description)).ToList();
         _selectedMode = Modes.FirstOrDefault(m => m.Mode == Settings.Modem.Mode) ?? Modes[0];
+        if (!string.Equals(_selectedMode.Mode, Settings.Modem.Mode, StringComparison.Ordinal))
+        {
+            // A mode an older version saved that the pinned library no longer offers: start on
+            // what the picker shows rather than fail when the station opens.
+            Save(Settings with { Modem = Settings.Modem with { Mode = _selectedMode.Mode } });
+        }
+
         UpdatePassband(_selectedMode.Mode);
 
         Sessions = new SessionsViewModel(() => _sessions, RememberCall);
@@ -428,14 +442,24 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             Mode = Settings.Modem.Mode,
             CentreFrequencyHz = Settings.Modem.CentreFrequencyHz,
+            Callsign = Settings.MyCall,
+            OccupiedBandwidthKhz = Settings.Modem.OfdmFmBandwidthKhz <= 0 ? null : Settings.Modem.OfdmFmBandwidthKhz,
+            StateDirectory = Path.GetDirectoryName(_store.FilePath) ?? Core.AppIdentity.DataDirectory,
             ChannelAccess = Settings.Modem.ChannelAccess,
             Modes = FmModes.Names,
         });
         _station = station;
+        _requestedMode = station.Mode;
+        _modeSwitching = false;
         Band.Clear();
         station.FrameHeard += frame => OnFrame(frame, generation);
         station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
         station.Notice += notice => OnUi(() => Note(notice));
+        if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
+        {
+            Note(new StationNotice(NoticeLevel.Info, SoundModemStation.OfdmFmGuidance));
+        }
+
         station.SpectrumLine += line => Band.Push(line, _transmittingNow);
         station.InputLevel += reading => OnUi(() => OnLevel(reading));
         station.TransmittingChanged += keyed => _transmittingNow = keyed;
@@ -470,6 +494,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _sessions = null;
         _station = null;
         _card = null;
+        _requestedMode = null;
+        _modeSwitching = false;
         if (sessions is not null)
         {
             await sessions.DisposeAsync();
@@ -516,9 +542,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         AppSettings before = Settings;
         bool running = Running;
         Save(settings);
+        UpdatePassband(settings.Modem.Mode);
         MyCall = settings.MyCall;
         if (running && !before.NeedsRestartFor(settings) && _station is { } station && _sessions is { } sessions)
         {
+            await station.SetOccupiedBandwidthAsync(
+                settings.Modem.OfdmFmBandwidthKhz <= 0 ? null : settings.Modem.OfdmFmBandwidthKhz);
             SelectMode(settings.Modem.Mode);
             station.SetChannelAccess(settings.Modem.ChannelAccess);
             sessions.AcceptIncoming = settings.Sessions.AcceptIncoming;
@@ -566,10 +595,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Save(Settings with { Modem = Settings.Modem with { Mode = value.Mode } });
         }
 
-        if (_station is { } station && station.Mode != value.Mode)
+        if (_station is { } station)
         {
-            _ = SetModeAsync(station, value.Mode);
-            _ = _simulation?.SetModeAsync(value.Mode);
+            string wanted = _requestedMode ?? station.Mode;
+            if (!string.Equals(wanted, value.Mode, StringComparison.Ordinal))
+            {
+                _requestedMode = value.Mode;
+                if (!_modeSwitching)
+                {
+                    _modeSwitching = true;
+                    _ = ApplyModeSwitchesAsync(station);
+                }
+            }
         }
     }
 
@@ -646,26 +683,156 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Sessions.Console.Note("beacon sent");
     }
 
-    private async Task SetModeAsync(SoundModemStation station, string mode)
+    private async Task ApplyModeSwitchesAsync(SoundModemStation station)
+    {
+        try
+        {
+            while (ReferenceEquals(_station, station))
+            {
+                string? target = _requestedMode;
+                if (target is null || string.Equals(station.Mode, target, StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                if (!await SetModeAsync(station, target))
+                {
+                    _requestedMode = station.Mode;
+                    break;
+                }
+
+                if (_simulation is { } simulation)
+                {
+                    try
+                    {
+                        await simulation.SetModeAsync(target);
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                    {
+                        Sessions.Console.Note("simulator mode not changed: " + ex.Message);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _modeSwitching = false;
+            if (ReferenceEquals(_station, station)
+                && _requestedMode is { } latest
+                && !string.Equals(station.Mode, latest, StringComparison.Ordinal))
+            {
+                _modeSwitching = true;
+                _ = ApplyModeSwitchesAsync(station);
+            }
+        }
+    }
+
+    private async Task<bool> SetModeAsync(SoundModemStation station, string mode)
     {
         try
         {
             await station.SetModeAsync(mode);
-            StatusText = $"{InterfaceName} - {mode} - {Settings.MyCall}";
+            if (ReferenceEquals(_station, station))
+            {
+                StatusText = $"{InterfaceName} - {station.Mode} - {Settings.MyCall}";
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
-            Sessions.Console.Note("mode not changed: " + ex.Message);
+            if (ex is not ObjectDisposedException)
+            {
+                Sessions.Console.Note("mode not changed: " + ex.Message);
+            }
+
+            return false;
         }
     }
 
     private void UpdatePassband(string mode)
     {
-        double centre = ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
+        double low;
+        double high;
+        double centre;
+        var marks = new List<double>();
+        double? requestedCentre = ModemCatalog.AcceptsCentreFrequency(mode) ? Settings.Modem.CentreFrequencyHz : null;
+        if (string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal))
+        {
+            // The station holds its bursts under the cap; with no cap show a nominal 16 kHz view.
+            double bandwidthKhz = Settings.Modem.OfdmFmBandwidthKhz > 0
+                ? Math.Max(Settings.Modem.OfdmFmBandwidthKhz, M0LTE.OfdmFm.Station.MinimumOccupiedBandwidthKhz)
+                : 16;
+            low = 0;
+            high = bandwidthKhz * 1000;
+            centre = (low + high) / 2;
+        }
+        else if (MeasureBand(mode, requestedCentre) is { } band)
+        {
+            low = band.LowHz;
+            high = band.HighHz;
+            centre = (low + high) / 2;
+            if (mode.StartsWith("afsk1200", StringComparison.Ordinal))
+            {
+                double toneCentre = requestedCentre ?? ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
+                marks.Add(toneCentre - 500);
+                marks.Add(toneCentre + 500);
+            }
+        }
+        else
+        {
+            centre = requestedCentre ?? ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
+            if (mode.StartsWith("afsk1200", StringComparison.Ordinal))
+            {
+                low = centre - 800;
+                high = centre + 800;
+                marks.Add(centre - 500);
+                marks.Add(centre + 500);
+            }
+            else
+            {
+                low = centre - 1300;
+                high = centre + 1300;
+            }
+        }
+
         ModeCentreHz = centre;
-        Passband = mode.StartsWith("afsk1200", StringComparison.Ordinal)
-            ? new Passband(centre - 800, centre + 800, $"0 {mode}", [centre - 500, centre + 500])
-            : new Passband(centre - 1300, centre + 1300, $"0 {mode}", []);
+        Passband = new Passband(low, high, $"0 {mode}", marks);
+        SpanHz = Math.Max(Settings.Ui.SpanHz, Math.Ceiling(high / 500.0) * 500);
+    }
+
+    private static (double LowHz, double HighHz)? MeasureBand(string mode, double? centreHz)
+    {
+        (string Mode, double? CentreHz) key = (mode, centreHz);
+        lock (MeasuredBands)
+        {
+            if (MeasuredBands.TryGetValue(key, out (double LowHz, double HighHz)? known))
+            {
+                return known;
+            }
+        }
+
+        (double LowHz, double HighHz)? measured = null;
+        try
+        {
+            int rate = ModemCatalog.DspRateFor(mode);
+            IModem modem = ModemCatalog.Create(mode, rate, _ => { }, new ModemOptions(CentreFrequencyHz: centreHz));
+            if (ModemBandProbe.TryMeasure(modem, rate, out double low, out double high) && high > low)
+            {
+                measured = (low, high);
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException)
+        {
+            // Fall back to the mode's nominal centre and passband below.
+        }
+
+        lock (MeasuredBands)
+        {
+            MeasuredBands[key] = measured;
+        }
+
+        return measured;
     }
 
     private void OpenLevels(ILevelControl? receive, ILevelControl? transmit)
@@ -817,7 +984,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void Note(StationNotice notice)
     {
         LastNotice = notice.Text;
-        if (notice.Level != NoticeLevel.Info || notice.Text.StartsWith("tx test", StringComparison.Ordinal) || notice.Text.StartsWith("mode", StringComparison.Ordinal))
+        if (notice.Level != NoticeLevel.Info || notice.Text.StartsWith("tx test", StringComparison.Ordinal) || notice.Text.StartsWith("mode", StringComparison.Ordinal) || notice.Text.StartsWith("ofdm-fm", StringComparison.Ordinal))
         {
             Sessions.Console.Note(notice.Text);
         }

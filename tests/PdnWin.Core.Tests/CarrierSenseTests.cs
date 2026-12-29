@@ -10,6 +10,7 @@ namespace PdnWin.Core.Tests;
 /// channel backwards: clear through an over and busy for about ten seconds after, which on air
 /// held our replies 5 to 18 s. The station reads it from the card's 48 kHz audio instead.
 /// </summary>
+[Collection("audio")]
 public class CarrierSenseTests
 {
     private const double IdleSeconds = 4;

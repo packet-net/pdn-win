@@ -47,8 +47,9 @@ public sealed record AppSettings
     /// <summary>
     /// Whether a running station has to be restarted to go from these settings to
     /// <paramref name="next"/>. It is opened with the callsign and the interface, so a change to
-    /// either means starting again, and dropping any connected sessions. Everything else is taken
-    /// on the air as it runs: the mode, TXDELAY and TXTAIL, the session options and the beacon.
+    /// either means starting again, and dropping any connected sessions. The OFDM-FM bandwidth
+    /// cap is fixed when its pipeline is built too. Everything else is taken on the air as it
+    /// runs: the mode, TXDELAY and TXTAIL, the session options and the beacon.
     /// The levels are set as they change, and the name is only for display.
     /// </summary>
     public bool NeedsRestartFor(AppSettings next)
@@ -56,7 +57,10 @@ public sealed record AppSettings
         ArgumentNullException.ThrowIfNull(next);
         return !string.Equals(MyCall, next.MyCall, StringComparison.OrdinalIgnoreCase)
             || Opened(Interface) != Opened(next.Interface)
-            || Modem.CentreFrequencyHz != next.Modem.CentreFrequencyHz;
+            || Modem.CentreFrequencyHz != next.Modem.CentreFrequencyHz
+            || ((string.Equals(Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal)
+                    || string.Equals(next.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
+                && Modem.OfdmFmBandwidthKhz != next.Modem.OfdmFmBandwidthKhz);
 
         static InterfaceSettings Opened(InterfaceSettings i) => i with { Name = null, CaptureLevelDb = null, RenderLevelDb = null };
     }
@@ -113,6 +117,14 @@ public sealed record ModemSettings
 
     /// <summary>The audio centre for modes that take one; null for the mode's default.</summary>
     public double? CentreFrequencyHz { get; init; }
+
+    /// <summary>OFDM-FM's occupied bandwidth cap in kHz: 11 suits a 12.5 kHz channel, 16 a 25 kHz
+    /// one; 0 leaves it uncapped. Only OFDM-FM uses it.</summary>
+    public int OfdmFmBandwidthKhz
+    {
+        get;
+        init => field = value < 0 ? 11 : value == 0 ? 0 : Math.Max(value, 9);
+    } = 11;
 
     /// <summary>
     /// TXDELAY and TXTAIL, which are the radio's: handhelds want a longer TXDELAY than the 300 ms

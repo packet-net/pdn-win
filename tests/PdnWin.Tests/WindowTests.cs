@@ -6,6 +6,7 @@ using PdnWin.App.Controls;
 using PdnWin.App.Views;
 using PdnWin.Core;
 using PdnWin.Core.Settings;
+using PdnWin.Core.Stations.SoundModem;
 using PdnWin.Core.Updates;
 using PdnWin.Hosting;
 using PdnWin.ViewModels;
@@ -48,6 +49,78 @@ public sealed class WindowTests(Ui ui) : IDisposable
         {
             await model.DisposeAsync();
             window.Close();
+        }
+    });
+
+    [Fact]
+    public Task The_mode_picker_follows_the_soundmodem_catalogue_and_runs_ofdm_fm() => ui.Run(async () =>
+    {
+        var stored = new AppSettings { MyCall = "M0LTE" };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null) { Simulate = true };
+        var window = new MainWindow(model);
+        window.Show();
+        Ui.Settle();
+
+        try
+        {
+            model.Modes.Select(m => m.Mode).Should().Contain(FmModes.OfdmFm, "OFDM-FM is an FM mode the library knows");
+            bool OffersOfdmFm(ComboBox box) => box.ItemsSource is IEnumerable<ModeChoice> choices && choices.Any(m => m.Mode == FmModes.OfdmFm);
+            window.GetVisualDescendants().OfType<ComboBox>().Any(OffersOfdmFm).Should().BeTrue("the picker lists what the mode list offers");
+
+            model.SelectedMode = model.Modes.Single(m => m.Mode == FmModes.OfdmFm);
+            model.Settings.Modem.Mode.Should().Be(FmModes.OfdmFm);
+
+            await model.StartAsync();
+            model.Status.Should().Be(StationStatus.Live);
+            model.StatusText.Should().Contain(FmModes.OfdmFm);
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("ofdm-fm: the modem owns channel access", StringComparison.Ordinal));
+
+            await model.ApplySettingsAsync(model.Settings with { Modem = model.Settings.Modem with { Mode = "afsk1200" } });
+            model.Status.Should().Be(StationStatus.Live, "a mode change is taken on the running station");
+            model.SelectedMode!.Mode.Should().Be("afsk1200");
+            for (int i = 0; i < 100 && !model.StatusText.Contains("afsk1200", StringComparison.Ordinal); i++)
+            {
+                await Task.Delay(50);
+                Ui.Settle();
+            }
+
+            model.StatusText.Should().Contain("afsk1200", "the running station really changed mode");
+        }
+        finally
+        {
+            await model.DisposeAsync();
+            window.Close();
+        }
+    });
+
+    [Fact]
+    public Task Rapid_mode_selections_settle_on_the_last_mode() => ui.Run(async () =>
+    {
+        var stored = new AppSettings { MyCall = "M0LTE", Modem = new ModemSettings { Mode = "afsk1200" } };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null) { Simulate = true };
+        await model.StartAsync();
+        try
+        {
+            ModeChoice ofdm = model.Modes.Single(m => m.Mode == FmModes.OfdmFm);
+            ModeChoice afsk = model.Modes.Single(m => m.Mode == "afsk1200");
+            model.SelectedMode = ofdm;
+            model.SelectedMode = afsk;
+            model.SelectedMode = ofdm;
+
+            for (int i = 0; i < 100 && !model.StatusText.Contains(FmModes.OfdmFm, StringComparison.Ordinal); i++)
+            {
+                await Task.Delay(50);
+                Ui.Settle();
+            }
+
+            await Task.Delay(250);
+            Ui.Settle();
+            model.SelectedMode.Should().Be(ofdm);
+            model.StatusText.Should().Contain(FmModes.OfdmFm, "the station finished on the last mode chosen");
+        }
+        finally
+        {
+            await model.DisposeAsync();
         }
     });
 
@@ -130,6 +203,90 @@ public sealed class WindowTests(Ui ui) : IDisposable
         }
 
         return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_settings_show_only_the_controls_that_apply_to_ofdm_fm() => ui.Run(() =>
+    {
+        var model = new SettingsViewModel(new AppSettings(), null);
+        var window = new SettingsWindow(model);
+        window.Show();
+        Ui.Settle();
+
+        try
+        {
+            model.IsOfdmFm.Should().BeFalse();
+            model.ChannelAccessApplies.Should().BeTrue();
+            Control ofdmCap = window.GetVisualDescendants().OfType<Control>()
+                .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "OFDM-FM occupied bandwidth");
+            ofdmCap.IsEffectivelyVisible.Should().BeFalse();
+
+            model.Mode = FmModes.OfdmFm;
+            Ui.Settle();
+            model.IsOfdmFm.Should().BeTrue();
+            model.ChannelAccessApplies.Should().BeFalse("OFDM-FM owns its channel access");
+            ofdmCap.IsEffectivelyVisible.Should().BeTrue();
+
+            model.OfdmFmBandwidthKhz = 5;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(9);
+            model.OfdmFmBandwidthKhz = -5;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(11);
+            model.OfdmFmBandwidthKhz = 0;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(0);
+            model.OfdmFmBandwidthKhz = 16;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(16);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_band_and_span_follow_the_mode_including_ofdm_fm_and_baseband_modes() => ui.Run(async () =>
+    {
+        var stored = new AppSettings
+        {
+            MyCall = "M0LTE",
+            Modem = new ModemSettings { Mode = FmModes.OfdmFm, OfdmFmBandwidthKhz = 16 },
+        };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null);
+
+        try
+        {
+            model.Passband!.LowHz.Should().Be(0);
+            model.Passband.HighHz.Should().Be(16000);
+            model.SpanHz.Should().Be(16000);
+
+            model.SelectedMode = model.Modes.Single(m => m.Mode == "fsk9600");
+            Ui.Settle();
+            model.Passband!.LowHz.Should().BeLessThan(500);
+            model.Passband.HighHz.Should().BeGreaterThan(3000);
+            model.SpanHz.Should().BeGreaterThan(3000, "the waterfall widens to show the baseband mode");
+            model.ModeCentreHz.Should().BeApproximately((model.Passband.LowHz + model.Passband.HighHz) / 2, 0.1);
+        }
+        finally
+        {
+            await model.DisposeAsync();
+        }
+
+        var shifted = new MainViewModel(Store(new AppSettings
+        {
+            MyCall = "M0LTE",
+            Modem = new ModemSettings { Mode = "afsk1200", CentreFrequencyHz = 2000 },
+        }), new AvaloniaUiThread(), hardware: null);
+        try
+        {
+            shifted.ModeCentreHz.Should().BeApproximately(2000, 80, "the passband follows a non-default audio centre");
+            shifted.Passband!.Marks.Should().Contain(m => Math.Abs(m - 1500) < 1);
+            shifted.Passband.Marks.Should().Contain(m => Math.Abs(m - 2500) < 1);
+        }
+        finally
+        {
+            await shifted.DisposeAsync();
+        }
     });
 
     [Fact]

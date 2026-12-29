@@ -11,6 +11,7 @@ namespace PdnWin.Core.Tests;
 /// Two complete stations, soundmodem and all, joined by a pair of real-time audio wires: the
 /// in-process path end to end, the way the app uses it, with nothing but the radio missing.
 /// </summary>
+[Collection("audio")]
 public sealed class SoundModemStationTests : IAsyncDisposable
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
