@@ -452,6 +452,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         station.FrameHeard += frame => OnFrame(frame, generation);
         station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
         station.Notice += notice => OnUi(() => Note(notice));
+        if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
+        {
+            Note(new StationNotice(NoticeLevel.Info, SoundModemStation.OfdmFmGuidance));
+        }
+
         station.SpectrumLine += line => Band.Push(line, _transmittingNow);
         station.InputLevel += reading => OnUi(() => OnLevel(reading));
         station.TransmittingChanged += keyed => _transmittingNow = keyed;
@@ -536,6 +541,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         MyCall = settings.MyCall;
         if (running && !before.NeedsRestartFor(settings) && _station is { } station && _sessions is { } sessions)
         {
+            await station.SetOccupiedBandwidthAsync(
+                settings.Modem.OfdmFmBandwidthKhz <= 0 ? null : settings.Modem.OfdmFmBandwidthKhz);
             SelectMode(settings.Modem.Mode);
             station.SetChannelAccess(settings.Modem.ChannelAccess);
             sessions.AcceptIncoming = settings.Sessions.AcceptIncoming;

@@ -202,5 +202,22 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         (await line.Task.WaitAsync(Patience, TestContext.Current.CancellationToken)).Should().Be("73 de M0LTE-9");
         Volatile.Read(ref bursts).Should().BeGreaterThan(0, "received bursts are reported to the listener as advice");
         Volatile.Read(ref busyChanges).Should().BeGreaterThan(0);
+
+        // Switching mode with a live session keeps it: the session's pre-OFDM-FM timers are
+        // restored on its stack thread and the catalogue mode carries the next line.
+        await _one.SetModeAsync("afsk1200", TestContext.Current.CancellationToken);
+        await _two.SetModeAsync("afsk1200", TestContext.Current.CancellationToken);
+        _one.AppliedOfdmTuningFor("M0LTE-9", "M1ABC-2").Should().BeNull();
+        var afterSwitch = new TaskCompletionSource<string>();
+        theirs.Line += (_, l) =>
+        {
+            if (l.Kind == SessionLineKind.Received)
+            {
+                afterSwitch.TrySetResult(l.Text);
+            }
+        };
+        outgoing.Send("after the mode switch");
+        (await afterSwitch.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).Should().Be("after the mode switch");
+        outgoing.State.Should().Be(LinkState.Connected);
     }
 }

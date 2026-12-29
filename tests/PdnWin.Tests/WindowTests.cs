@@ -73,6 +73,7 @@ public sealed class WindowTests(Ui ui) : IDisposable
             await model.StartAsync();
             model.Status.Should().Be(StationStatus.Live);
             model.StatusText.Should().Contain(FmModes.OfdmFm);
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("ofdm-fm: the modem owns channel access", StringComparison.Ordinal));
 
             await model.ApplySettingsAsync(model.Settings with { Modem = model.Settings.Modem with { Mode = "afsk1200" } });
             model.Status.Should().Be(StationStatus.Live, "a mode change is taken on the running station");

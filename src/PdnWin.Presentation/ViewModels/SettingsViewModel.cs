@@ -130,7 +130,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     /// <summary>Whether OFDM-FM is chosen: it sets its own channel access and bandwidth.</summary>
     public bool IsOfdmFm => string.Equals(Mode, FmModes.OfdmFm, StringComparison.Ordinal);
 
-    /// <summary>Whether TXDELAY and TXTAIL apply to the chosen mode.</summary>
+    /// <summary>Whether TXDELAY applies to the chosen mode (OFDM-FM sets its own keyup lead-in).</summary>
     public bool ChannelAccessApplies => !IsOfdmFm;
 
     /// <summary>The PTT choices.</summary>

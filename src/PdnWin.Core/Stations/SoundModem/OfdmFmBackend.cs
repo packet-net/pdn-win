@@ -14,8 +14,12 @@ internal sealed class OfdmFmBackend : IDisposable
 {
     private readonly Channel<(byte[] Frame, DateTimeOffset At)> _monitor = Channel.CreateUnbounded<(byte[], DateTimeOffset)>();
     private readonly Action<HeardFrame> _frameHeard;
+    private readonly Action<Exception>? _monitorFaulted;
     private readonly TimeProvider _time;
     private readonly Task _monitorPump;
+    private readonly Lock _reportGate = new();
+    private DateTimeOffset _lastReported;
+    private int _monitorFaultedOnce;
     private bool _disposed;
 
     public OfdmFmBackend(
@@ -24,7 +28,8 @@ internal sealed class OfdmFmBackend : IDisposable
         ModemFramePort port,
         ModemAx25Transport frames,
         TimeProvider time,
-        Action<HeardFrame> frameHeard)
+        Action<HeardFrame> frameHeard,
+        Action<Exception>? monitorFaulted = null)
     {
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(tuning);
@@ -39,6 +44,7 @@ internal sealed class OfdmFmBackend : IDisposable
         Sessions = new OfdmFmSessionTuning(tuning);
         _time = time;
         _frameHeard = frameHeard;
+        _monitorFaulted = monitorFaulted;
         Port.FrameReceived += OnFrameReceived;
         _monitorPump = Task.Run(MonitorLoop);
     }
@@ -53,6 +59,22 @@ internal sealed class OfdmFmBackend : IDisposable
 
     public OfdmFmSessionTuning Sessions { get; }
 
+    /// <summary>True once for each actual transmission completion. Coalesced waiters of the same
+    /// frame all see the same Completed instant, so only the first reports a monitor entry.</summary>
+    public bool ShouldReportTransmission(DateTimeOffset completed)
+    {
+        lock (_reportGate)
+        {
+            if (completed == _lastReported)
+            {
+                return false;
+            }
+
+            _lastReported = completed;
+            return true;
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_disposed)
@@ -61,22 +83,52 @@ internal sealed class OfdmFmBackend : IDisposable
         }
 
         _disposed = true;
-        Port.FrameReceived -= OnFrameReceived;
-        _monitor.Writer.TryComplete();
-        Sessions.Dispose();
-        await Frames.DisposeAsync().ConfigureAwait(false);
-        Port.Dispose();
-        Tuning.Dispose();
-
-        // The host joins its decode workers; doing that on the thread pool keeps a decode in
-        // progress from freezing the UI thread that stopped the station or changed mode.
-        await Task.Run(Host.Dispose).ConfigureAwait(false);
         try
         {
-            await _monitorPump.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            Port.FrameReceived -= OnFrameReceived;
+            _monitor.Writer.TryComplete();
+            try
+            {
+                Sessions.Dispose();
+            }
+            finally
+            {
+                try
+                {
+                    await Frames.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    try
+                    {
+                        Port.Dispose();
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            Tuning.Dispose();
+                        }
+                        finally
+                        {
+                            // The host joins its decode workers; doing that on the thread pool
+                            // keeps a decode in progress from freezing the UI thread that stopped
+                            // the station or changed mode.
+                            await Task.Run(Host.Dispose).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
         }
-        catch (TimeoutException)
+        finally
         {
+            try
+            {
+                await _monitorPump.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
         }
     }
 
@@ -93,12 +145,27 @@ internal sealed class OfdmFmBackend : IDisposable
         {
             await foreach ((byte[] frame, DateTimeOffset at) in _monitor.Reader.ReadAllAsync().ConfigureAwait(false))
             {
-                _frameHeard(new HeardFrame(at, FrameDirection.Received, frame, new HeardFrameQuality(Mode: FmModes.OfdmFm)));
+                try
+                {
+                    _frameHeard(new HeardFrame(at, FrameDirection.Received, frame, new HeardFrameQuality(Mode: FmModes.OfdmFm)));
+                }
+                catch (Exception ex) when (!_disposed)
+                {
+                    // One subscriber's fault must not end the monitor pump for every later frame.
+                    if (Interlocked.Exchange(ref _monitorFaultedOnce, 1) == 0)
+                    {
+                        _monitorFaulted?.Invoke(ex);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Disposal raced the handler.
+                }
             }
         }
         catch (Exception)
         {
-            // The pipeline is being torn down; the monitor has nothing more to show.
+            // The channel was completed or the pipeline is being torn down.
         }
     }
 }
