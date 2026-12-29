@@ -78,6 +78,53 @@ public class RadioCarrierDriverTests
         await WaitUntilAsync(() => carrier.RadioBusy == false, "DCD reports flow from the recovered radio");
     }
 
+    [Fact]
+    public async Task The_real_driver_surfaces_a_radio_restart_and_progress_is_enabled_again()
+    {
+        using var server = new FakeCcdiServer();
+        server.Start();
+        var audio = new AudioFallback();
+        var timing = new RadioCarrierTiming
+        {
+            RssiDisplayPoll = TimeSpan.FromMilliseconds(100),
+            ProgressRecheck = TimeSpan.FromSeconds(30),
+            ProbeRetry = TimeSpan.FromMilliseconds(100),
+            FaultPoll = TimeSpan.FromMilliseconds(20),
+        };
+        var options = new TaitCcdiRadioOptions
+        {
+            KeepAliveInterval = TimeSpan.FromSeconds(30),
+            TransactionTimeout = TimeSpan.FromSeconds(1),
+            PromptErrorGrace = TimeSpan.Zero,
+        };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            new CarrierSenseSettings { Kind = CarrierSenseKind.TaitCcdi, TaitPort = "loopback", TaitBaud = 28800 },
+            _ => { },
+            audio,
+            _ =>
+            {
+                TaitCcdiRadio radio = TaitCcdiRadio.OpenTcp("127.0.0.1", server.Port, 28800, null, options, TimeProvider.System)
+                    .GetAwaiter().GetResult();
+                return new TaitRadioCarrierDevice(radio);
+            },
+            timing);
+
+        await WaitUntilAsync(() => server.ProgressCount >= 1, "PROGRESS messages were enabled");
+        server.Send("p0206C8\r");
+        await WaitUntilAsync(() => carrier.RadioBusy == false, "the radio's clear reaches the carrier");
+
+        int progressBefore = server.ProgressCount;
+        server.Send("p021FB7\r");
+        await WaitUntilAsync(
+            () => carrier.RadioBusy is null && server.ProgressCount > progressBefore,
+            "the real driver's RadioRestarted report clears the old verdict and PROGRESS is enabled again");
+
+        server.Send("p0205C9\r");
+        await WaitUntilAsync(() => carrier.RadioBusy == true, "a fresh busy report after the restart is believed");
+        server.Send("p0206C8\r");
+        await WaitUntilAsync(() => carrier.RadioBusy == false, "a fresh clear report after the restart is believed");
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, string because)
     {
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(8);

@@ -71,7 +71,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private int _generation;
     private string? _requestedMode;
     private bool _modeSwitching;
-    private static readonly TimeSpan RxMonitorCloseGrace = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RxMonitorCloseGrace = TimeSpan.FromSeconds(2);
     private RxAudioMonitor? _rxMonitor;
     private RxAudioMonitor? _closingRxMonitor;
     private DateTime _closingRxMonitorSince;

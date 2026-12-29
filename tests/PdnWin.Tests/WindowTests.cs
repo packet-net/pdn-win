@@ -130,6 +130,47 @@ public sealed class WindowTests(Ui ui) : IDisposable
     });
 
     [Fact]
+    public Task Stopping_a_stuck_monitor_keeps_the_closing_guard_until_the_grace_expires() => ui.Run(async () =>
+    {
+        var output = new BlockingOutput(48000);
+        var hardware = new MonitorHardware(output);
+        var model = new MainViewModel(Store(new AppSettings { MyCall = "M0LTE" }), new AvaloniaUiThread(), hardware) { Simulate = true };
+        await model.StartAsync();
+        try
+        {
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeTrue();
+            for (int i = 0; i < 100 && !output.Entered.Task.IsCompleted; i++)
+            {
+                await Task.Delay(20);
+                Ui.Settle();
+            }
+
+            output.Entered.Task.IsCompleted.Should().BeTrue("the monitor is inside a blocking write");
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeFalse();
+            output.DisposedCount.Should().Be(0, "the blocked output stays owned by its writer");
+
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeFalse("Listen is refused while the old output is still closing");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("still closing", StringComparison.Ordinal));
+
+            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            Ui.Settle();
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeTrue("after the grace a new output can be opened");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("did not close", StringComparison.Ordinal));
+        }
+        finally
+        {
+            output.Release.Set();
+            await Task.Delay(100);
+            Ui.Settle();
+            await model.DisposeAsync();
+        }
+    });
+
+    [Fact]
     public Task Rapid_mode_selections_settle_on_the_last_mode() => ui.Run(async () =>
     {
         var stored = new AppSettings { MyCall = "M0LTE", Modem = new ModemSettings { Mode = "afsk1200" } };
@@ -587,6 +628,31 @@ public sealed class WindowTests(Ui ui) : IDisposable
             Task.FromResult<OpenedInterface?>(null);
 
         public IAudioOutput OpenMonitorOutput(int sampleRate) => output;
+    }
+
+    private sealed class BlockingOutput(int sampleRate) : IAudioOutput, IDisposable
+    {
+        private int _disposed;
+
+        public int SampleRate { get; } = sampleRate;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ManualResetEventSlim Release { get; } = new(false);
+
+        public int DisposedCount => Volatile.Read(ref _disposed);
+
+        public void Write(ReadOnlySpan<float> samples)
+        {
+            Entered.TrySetResult();
+            Release.Wait();
+        }
+
+        public void Drain()
+        {
+        }
+
+        public void Dispose() => Interlocked.Increment(ref _disposed);
     }
 
     private sealed class CapturingOutput(int sampleRate) : IAudioOutput, IDisposable

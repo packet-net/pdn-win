@@ -66,8 +66,10 @@ internal sealed record RadioCarrierTiming
     /// <summary>RSSI poll for an RSSI threshold: fast enough to catch a short burst.</summary>
     public TimeSpan RssiThresholdPoll { get; init; } = TimeSpan.FromMilliseconds(100);
 
-    /// <summary>RSSI poll for the display only (DCD-only mode).</summary>
-    public TimeSpan RssiDisplayPoll { get; init; } = TimeSpan.FromMilliseconds(500);
+    /// <summary>RSSI poll for the display only (DCD-only mode). Also keeps the link probed:
+    /// a radio boot cannot fit between 100 ms polls, so a power cycle shows up as a timeout and
+    /// invalidates the old DCD verdict.</summary>
+    public TimeSpan RssiDisplayPoll { get; init; } = TimeSpan.FromMilliseconds(100);
 
     /// <summary>How often PROGRESS is turned on again while the link is healthy. A radio power
     /// cycle forgets it, and no fault is reported for a cycle short enough to miss the watchdog.</summary>
@@ -481,6 +483,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
             _trouble = null;
             _rssiKnown = false;
             _rssiError = null;
+            _progressNoticeSent = true;
             _restartPending = true;
         }
     }
@@ -526,10 +529,12 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 }
 
                 bool restart;
+                bool ready;
                 lock (_gate)
                 {
                     restart = _restartPending;
                     _restartPending = false;
+                    ready = _progressOn && _progressError is null && _trouble is null;
                 }
 
                 if (healed || restart)
@@ -538,11 +543,6 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 }
 
                 DateTimeOffset now = _time.GetUtcNow();
-                bool ready;
-                lock (_gate)
-                {
-                    ready = _progressOn && _progressError is null && _trouble is null;
-                }
 
                 if (!ready)
                 {
@@ -798,7 +798,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         // "unsupported command" and "parameter error" are the deterministic replies of a radio
         // that will never support the query; anything else means it did not answer properly.
         return e is TaitCcdiException ccdi
-            && ccdi.Error is not { Category: '0', ErrorNumber: 0x01 or 0x03 };
+            && ccdi.Error is not { Category: '0', ErrorNumber: 0x01 or 0x03 or 0x06 };
     }
 
     private async Task DelayAsync(TimeSpan delay, CancellationToken token)

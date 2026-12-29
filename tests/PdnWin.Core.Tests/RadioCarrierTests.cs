@@ -265,6 +265,7 @@ public class RadioCarrierTests
     public async Task Rssi_threshold_polls_fast_combines_with_dcd_and_surfaces_read_failures()
     {
         RadioCarrierTiming.Default.RssiThresholdPoll.Should().Be(TimeSpan.FromMilliseconds(100), "short bursts must not fall between polls");
+        RadioCarrierTiming.Default.RssiDisplayPoll.Should().Be(TimeSpan.FromMilliseconds(100), "a reset cannot hide between polls");
 
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
@@ -359,7 +360,7 @@ public class RadioCarrierTests
     }
 
     [Fact]
-    public async Task A_radio_error_reply_during_boot_invalidates_the_dcd_like_a_timeout()
+    public async Task A_radio_error_reply_during_boot_or_a_bad_frame_invalidates_the_dcd_like_a_timeout()
     {
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
@@ -375,8 +376,8 @@ public class RadioCarrierTests
         radio.SetBusy(false);
         carrier.RadioBusy.Should().BeFalse();
 
-        rssiError = new TaitCcdiException("q0450645C", new CcdiErrorMessage('1', 0x02));
-        await WaitUntilAsync(() => carrier.RadioBusy is null, "a system error clears the old DCD verdict");
+        rssiError = new TaitCcdiException("q0450645C", new CcdiErrorMessage('0', 0x05));
+        await WaitUntilAsync(() => carrier.RadioBusy is null, "a not-ready reply clears the old DCD verdict");
         carrier.Busy.Should().BeTrue("the audio detector decides while the radio is not answering properly");
 
         rssiError = null;
@@ -384,6 +385,38 @@ public class RadioCarrierTests
         carrier.RadioBusy.Should().BeNull("the old clear is not trusted again until a fresh report");
         radio.SetBusy(false);
         carrier.RadioBusy.Should().BeFalse();
+
+        rssiError = new FormatException("bad frame");
+        await WaitUntilAsync(() => carrier.RadioBusy is null, "a malformed reply clears the old DCD verdict");
+        rssiError = null;
+        await WaitUntilAsync(() => carrier.Problem is null, "the RSSI poll recovers again");
+        radio.SetBusy(false);
+        carrier.RadioBusy.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_configuration_rejection_on_rssi_keeps_the_dcd_verdict()
+    {
+        var audio = new AudioFallback { Busy = true };
+        var radio = new FakeRadio();
+        Exception? rssiError = new TaitCcdiException("q0450645C", new CcdiErrorMessage('0', 0x06));
+        radio.OnRssi = _ => rssiError is null
+            ? ValueTask.FromResult(-90f)
+            : ValueTask.FromException<float>(rssiError);
+        var timing = FastTiming() with { ProgressRecheck = TimeSpan.FromSeconds(30) };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, timing);
+
+        await WaitUntilAsync(() => radio.ProgressCalls > 0, "progress enabled");
+        radio.SetBusy(false);
+        await WaitUntilAsync(
+            () => carrier.Problem?.Contains("RSSI reads failing", StringComparison.Ordinal) == true,
+            "the rejected RSSI query is reported");
+        carrier.RadioBusy.Should().BeFalse("a deterministic configuration rejection does not invalidate DCD");
+        carrier.Busy.Should().BeFalse("the radio's clear still overrules audio");
+
+        rssiError = null;
+        await WaitUntilAsync(() => carrier.Problem is null, "the RSSI poll recovers");
     }
 
     [Fact]

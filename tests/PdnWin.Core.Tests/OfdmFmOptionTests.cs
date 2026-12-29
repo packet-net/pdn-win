@@ -190,6 +190,41 @@ public class OfdmFmOptionTests
     }
 
     [Fact]
+    public async Task Waiter_waits_for_an_inflight_notice_when_the_last_subscriber_detaches()
+    {
+        using var toRadio = new AudioWire(48000);
+        using var fromRadio = new AudioWire(48000);
+        var card = new WiredSoundCard("detach", fromRadio, toRadio);
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        await using var station = new SoundModemStation(card, new SoundModemStationOptions
+        {
+            Mode = "afsk1200",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        });
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Action<StationNotice> handler = _ =>
+        {
+            entered.Set();
+            release.Wait();
+        };
+        station.Notice += handler;
+
+        entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).Should().BeTrue();
+        Task drained = station.WhenNoticesDeliveredAsync();
+        station.Notice -= handler;
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        drained.IsCompleted.Should().BeFalse("the in-flight handler has not returned yet");
+
+        release.Set();
+        await drained.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task A_quiet_input_in_ofdm_fm_warns_that_carrier_sense_needs_hiss()
     {
         using var toRadio = new AudioWire(48000);

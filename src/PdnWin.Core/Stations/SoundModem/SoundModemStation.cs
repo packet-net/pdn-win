@@ -320,7 +320,7 @@ public sealed class SoundModemStation :
             lock (_noticeGate)
             {
                 _notice -= value;
-                if (_notice is null)
+                if (_notice is null && !_noticeInFlight)
                 {
                     // Delivery is paused with no subscriber; let a waiter finish instead of
                     // waiting for a subscriber that may never come.
@@ -711,15 +711,24 @@ public sealed class SoundModemStation :
             lock (_noticeGate)
             {
                 _noticeInFlight = false;
-                if (_notices.Count == 0 && _noticeDropped > 0 && _notice is not null)
+                if (_notice is null)
                 {
-                    _notices.Enqueue(DroppedSummary(_noticeDropped));
-                    _noticeDropped = 0;
-                }
-
-                if (_notices.Count == 0)
-                {
+                    // The last subscriber left during delivery; queued notices wait for another
+                    // subscriber, and a waiter only needs the handler call to have returned.
                     CompleteNoticeWaitersLocked();
+                }
+                else
+                {
+                    if (_notices.Count == 0 && _noticeDropped > 0)
+                    {
+                        _notices.Enqueue(DroppedSummary(_noticeDropped));
+                        _noticeDropped = 0;
+                    }
+
+                    if (_notices.Count == 0)
+                    {
+                        CompleteNoticeWaitersLocked();
+                    }
                 }
             }
         }
