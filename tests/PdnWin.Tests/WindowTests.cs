@@ -94,6 +94,37 @@ public sealed class WindowTests(Ui ui) : IDisposable
     });
 
     [Fact]
+    public Task Rapid_mode_selections_settle_on_the_last_mode() => ui.Run(async () =>
+    {
+        var stored = new AppSettings { MyCall = "M0LTE", Modem = new ModemSettings { Mode = "afsk1200" } };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null) { Simulate = true };
+        await model.StartAsync();
+        try
+        {
+            ModeChoice ofdm = model.Modes.Single(m => m.Mode == FmModes.OfdmFm);
+            ModeChoice afsk = model.Modes.Single(m => m.Mode == "afsk1200");
+            model.SelectedMode = ofdm;
+            model.SelectedMode = afsk;
+            model.SelectedMode = ofdm;
+
+            for (int i = 0; i < 100 && !model.StatusText.Contains(FmModes.OfdmFm, StringComparison.Ordinal); i++)
+            {
+                await Task.Delay(50);
+                Ui.Settle();
+            }
+
+            await Task.Delay(250);
+            Ui.Settle();
+            model.SelectedMode.Should().Be(ofdm);
+            model.StatusText.Should().Contain(FmModes.OfdmFm, "the station finished on the last mode chosen");
+        }
+        finally
+        {
+            await model.DisposeAsync();
+        }
+    });
+
+    [Fact]
     public Task A_newer_release_shows_in_the_title_bar_with_how_to_get_it() => ui.Run(async () =>
     {
         var model = new MainViewModel(Store(new AppSettings()), new AvaloniaUiThread(), hardware: null) { Simulate = true };

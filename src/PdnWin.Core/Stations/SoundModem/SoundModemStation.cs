@@ -101,7 +101,7 @@ public sealed class SoundModemStation :
     private readonly Lock _sessionGate = new();
     private readonly List<WeakReference<Ax25Session>> _observedSessions = [];
     private readonly ConditionalWeakTable<Ax25Session, object> _subscribedSessions = [];
-    private readonly ConditionalWeakTable<Ax25Session, PendingRestore> _pendingRestore = [];
+    private readonly List<(WeakReference<Ax25Session> Session, SessionDefaults Defaults)> _pendingRestore = [];
     private readonly SemaphoreSlim _modeSwitch = new(1, 1);
     private OfdmFmSessionTuning? _sessionTuning;
     private int _ofdmLowLevelNoticed;
@@ -427,28 +427,64 @@ public sealed class SoundModemStation :
 
             // Stop the transmitter (which unkeys) while the channel and card are still alive, then
             // close the card and join the receive thread before disposing a pipeline the receive
-            // thread could still be feeding.
+            // thread could still be feeding. Every later step runs even if one throws.
             Pipeline pipeline = _pipeline;
             try
             {
-                pipeline.ReceiveEnd.Cancel();
-                await pipeline.StopTransmitterAsync().ConfigureAwait(false);
-                _card.Dispose();
-                _rxPump.Join(TimeSpan.FromSeconds(2));
-                _pipelineUse.EnterWriteLock();
-                _pipelineUse.ExitWriteLock();
-                lock (_gate)
+                try
                 {
-                    SwitchSessionTuning(null);
+                    pipeline.ReceiveEnd.Cancel();
+                    await pipeline.StopTransmitterAsync().ConfigureAwait(false);
                 }
-
-                _transport.SetOfdmBackend(null);
-                UnsubscribeSessions();
-                await pipeline.DisposeResourcesAsync().ConfigureAwait(false);
+                finally
+                {
+                    try
+                    {
+                        _card.Dispose();
+                    }
+                    finally
+                    {
+                        _rxPump.Join(TimeSpan.FromSeconds(2));
+                    }
+                }
             }
             finally
             {
-                _stopping.Dispose();
+                try
+                {
+                    _pipelineUse.EnterWriteLock();
+                    _pipelineUse.ExitWriteLock();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                try
+                {
+                    lock (_gate)
+                    {
+                        SwitchSessionTuning(null);
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        _transport.SetOfdmBackend(null);
+                        UnsubscribeSessions();
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            await pipeline.DisposeResourcesAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _stopping.Dispose();
+                        }
+                    }
+                }
             }
 
             // _pipelineUse is deliberately left undisposed: a late transport Send may be about to
@@ -585,7 +621,7 @@ public sealed class SoundModemStation :
                 ofdmFrames = new ModemAx25Transport(ofdmPort, ofdmHost, _time);
                 ofdmBackend = new OfdmFmBackend(
                     ofdmHost, ofdmTuning, ofdmPort, ofdmFrames, _time, frame => FrameHeard?.Invoke(frame),
-                    ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "monitor stopped: " + ex.Message)));
+                    ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "monitor: " + ex.Message)));
                 ofdmFrames.Warning += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
             }
             else
@@ -853,8 +889,7 @@ public sealed class SoundModemStation :
                 {
                     if (defaults is { } original)
                     {
-                        _pendingRestore.Remove(session);
-                        _pendingRestore.Add(session, new PendingRestore(original));
+                        QueueRestoreLocked(session, original);
                     }
                 }
             }
@@ -865,12 +900,7 @@ public sealed class SoundModemStation :
                 {
                     SessionDefaults? defaults = restored.TryGetValue(session, out SessionDefaults? previousDefaults)
                         ? previousDefaults
-                        : _pendingRestore.TryGetValue(session, out PendingRestore? pending) ? pending.Defaults : null;
-                    if (defaults is not null)
-                    {
-                        _pendingRestore.Remove(session);
-                    }
-
+                        : TakeRestoreLocked(session);
                     next.AttachExisting(session, defaults);
                 }
             }
@@ -881,18 +911,63 @@ public sealed class SoundModemStation :
 
     private void RestorePendingLocked(Ax25Session session)
     {
-        if (_pendingRestore.TryGetValue(session, out PendingRestore? pending))
+        if (TakeRestoreLocked(session) is { } defaults)
         {
-            _pendingRestore.Remove(session);
-            session.Context.K = pending.Defaults.K;
-            session.Context.Srt = pending.Defaults.Srt;
-            session.Context.T1V = pending.Defaults.T1V;
+            session.Context.K = defaults.K;
+            session.Context.Srt = defaults.Srt;
+            session.Context.T1V = defaults.T1V;
         }
     }
 
-    private sealed class PendingRestore(SessionDefaults defaults)
+    private void QueueRestoreLocked(Ax25Session session, SessionDefaults defaults)
     {
-        public SessionDefaults Defaults { get; } = defaults;
+        for (int i = _pendingRestore.Count - 1; i >= 0; i--)
+        {
+            if (!_pendingRestore[i].Session.TryGetTarget(out Ax25Session? existing))
+            {
+                _pendingRestore.RemoveAt(i);
+            }
+            else if (ReferenceEquals(existing, session))
+            {
+                _pendingRestore.RemoveAt(i);
+            }
+        }
+
+        _pendingRestore.Add((new WeakReference<Ax25Session>(session), defaults));
+    }
+
+    private SessionDefaults? TakeRestoreLocked(Ax25Session session)
+    {
+        for (int i = _pendingRestore.Count - 1; i >= 0; i--)
+        {
+            if (!_pendingRestore[i].Session.TryGetTarget(out Ax25Session? target))
+            {
+                _pendingRestore.RemoveAt(i);
+            }
+            else if (ReferenceEquals(target, session))
+            {
+                SessionDefaults defaults = _pendingRestore[i].Defaults;
+                _pendingRestore.RemoveAt(i);
+                return defaults;
+            }
+        }
+
+        return null;
+    }
+
+    private void RestoreAllPendingLocked()
+    {
+        foreach ((WeakReference<Ax25Session> reference, SessionDefaults defaults) in _pendingRestore)
+        {
+            if (reference.TryGetTarget(out Ax25Session? session))
+            {
+                session.Context.K = defaults.K;
+                session.Context.Srt = defaults.Srt;
+                session.Context.T1V = defaults.T1V;
+            }
+        }
+
+        _pendingRestore.Clear();
     }
 
     private void UnsubscribeSessions()
@@ -905,9 +980,9 @@ public sealed class SoundModemStation :
                 session.TransitionFired -= OnSessionTransition;
             }
 
+            RestoreAllPendingLocked();
             _observedSessions.Clear();
             _subscribedSessions.Clear();
-            _pendingRestore.Clear();
         }
     }
 
@@ -940,14 +1015,18 @@ public sealed class SoundModemStation :
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+            if (backend.ShouldReportFailure(ex))
+            {
+                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+            }
+
             throw;
         }
 
         // OFDM-FM's modem host is not a modem on the channel, so the channel's transmitted-frame
         // report never fires for it; give the monitor the frame here instead. A byte-equal retry
         // folded into one outstanding send completes its waiters together and reports once.
-        if (backend.ShouldReportTransmission(completion.Completed))
+        if (backend.ShouldReportTransmission(completion.Completed, frame))
         {
             FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame));
         }

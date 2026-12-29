@@ -18,7 +18,9 @@ internal sealed class OfdmFmBackend : IDisposable
     private readonly TimeProvider _time;
     private readonly Task _monitorPump;
     private readonly Lock _reportGate = new();
-    private DateTimeOffset _lastReported;
+    private DateTimeOffset _lastCompleted;
+    private HashSet<string> _reportedFrames = [];
+    private Exception? _lastFailure;
     private int _monitorFaultedOnce;
     private bool _disposed;
 
@@ -60,17 +62,35 @@ internal sealed class OfdmFmBackend : IDisposable
     public OfdmFmSessionTuning Sessions { get; }
 
     /// <summary>True once for each actual transmission completion. Coalesced waiters of the same
-    /// frame all see the same Completed instant, so only the first reports a monitor entry.</summary>
-    public bool ShouldReportTransmission(DateTimeOffset completed)
+    /// frame all see the same Completed instant and bytes, so only the first reports a monitor
+    /// entry; a distinct frame completing on the same tick still reports.</summary>
+    public bool ShouldReportTransmission(DateTimeOffset completed, ReadOnlySpan<byte> frame)
+    {
+        string key = Convert.ToBase64String(frame);
+        lock (_reportGate)
+        {
+            if (completed != _lastCompleted)
+            {
+                _lastCompleted = completed;
+                _reportedFrames = new HashSet<string>(StringComparer.Ordinal);
+            }
+
+            return _reportedFrames.Add(key);
+        }
+    }
+
+    /// <summary>True once for each failed send. Coalesced waiters of the same frame receive the
+    /// same exception instance, so the warning is said once.</summary>
+    public bool ShouldReportFailure(Exception failure)
     {
         lock (_reportGate)
         {
-            if (completed == _lastReported)
+            if (ReferenceEquals(_lastFailure, failure))
             {
                 return false;
             }
 
-            _lastReported = completed;
+            _lastFailure = failure;
             return true;
         }
     }
@@ -154,7 +174,14 @@ internal sealed class OfdmFmBackend : IDisposable
                     // One subscriber's fault must not end the monitor pump for every later frame.
                     if (Interlocked.Exchange(ref _monitorFaultedOnce, 1) == 0)
                     {
-                        _monitorFaulted?.Invoke(ex);
+                        try
+                        {
+                            _monitorFaulted?.Invoke(ex);
+                        }
+                        catch (Exception)
+                        {
+                            // The fault reporter itself failed; keep draining frames regardless.
+                        }
                     }
                 }
                 catch (Exception)

@@ -185,6 +185,7 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
 
         (int K, TimeSpan T1V)? applied = _one.AppliedOfdmTuningFor("M0LTE-9", "M1ABC-2");
         applied.Should().NotBeNull("the connected session is tuned from the modem's link state");
+        _two.AppliedOfdmTuningFor("M1ABC-2", "M0LTE-9").Should().NotBeNull("the incoming side is tuned too");
         Ax25Session? link = a.SessionFor(Callsign.Parse("M1ABC-2"));
         link.Should().NotBeNull();
         link!.Context.K.Should().Be(applied!.Value.K);

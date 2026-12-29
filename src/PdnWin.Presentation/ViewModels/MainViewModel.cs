@@ -69,7 +69,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool _startAgain;
     private volatile bool _transmittingNow;
     private int _generation;
-    private int _modeChange;
+    private string? _requestedMode;
+    private bool _modeSwitching;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLive))]
@@ -448,6 +449,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Modes = FmModes.Names,
         });
         _station = station;
+        _requestedMode = station.Mode;
+        _modeSwitching = false;
         Band.Clear();
         station.FrameHeard += frame => OnFrame(frame, generation);
         station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
@@ -491,6 +494,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _sessions = null;
         _station = null;
         _card = null;
+        _requestedMode = null;
+        _modeSwitching = false;
         if (sessions is not null)
         {
             await sessions.DisposeAsync();
@@ -590,11 +595,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Save(Settings with { Modem = Settings.Modem with { Mode = value.Mode } });
         }
 
-        if (_station is { } station && station.Mode != value.Mode)
+        if (_station is { } station)
         {
-            int change = Interlocked.Increment(ref _modeChange);
-            _ = SetModeAsync(station, value.Mode, change);
-            _ = _simulation?.SetModeAsync(value.Mode);
+            string wanted = _requestedMode ?? station.Mode;
+            if (!string.Equals(wanted, value.Mode, StringComparison.Ordinal))
+            {
+                _requestedMode = value.Mode;
+                if (!_modeSwitching)
+                {
+                    _modeSwitching = true;
+                    _ = ApplyModeSwitchesAsync(station);
+                }
+            }
         }
     }
 
@@ -671,15 +683,61 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Sessions.Console.Note("beacon sent");
     }
 
-    private async Task SetModeAsync(SoundModemStation station, string mode, int change)
+    private async Task ApplyModeSwitchesAsync(SoundModemStation station)
+    {
+        try
+        {
+            while (ReferenceEquals(_station, station))
+            {
+                string? target = _requestedMode;
+                if (target is null || string.Equals(station.Mode, target, StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                if (!await SetModeAsync(station, target))
+                {
+                    _requestedMode = station.Mode;
+                    break;
+                }
+
+                if (_simulation is { } simulation)
+                {
+                    try
+                    {
+                        await simulation.SetModeAsync(target);
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                    {
+                        Sessions.Console.Note("simulator mode not changed: " + ex.Message);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _modeSwitching = false;
+            if (ReferenceEquals(_station, station)
+                && _requestedMode is { } latest
+                && !string.Equals(station.Mode, latest, StringComparison.Ordinal))
+            {
+                _modeSwitching = true;
+                _ = ApplyModeSwitchesAsync(station);
+            }
+        }
+    }
+
+    private async Task<bool> SetModeAsync(SoundModemStation station, string mode)
     {
         try
         {
             await station.SetModeAsync(mode);
-            if (ReferenceEquals(_station, station) && change == Volatile.Read(ref _modeChange))
+            if (ReferenceEquals(_station, station))
             {
                 StatusText = $"{InterfaceName} - {station.Mode} - {Settings.MyCall}";
             }
+
+            return true;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
@@ -687,6 +745,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 Sessions.Console.Note("mode not changed: " + ex.Message);
             }
+
+            return false;
         }
     }
 

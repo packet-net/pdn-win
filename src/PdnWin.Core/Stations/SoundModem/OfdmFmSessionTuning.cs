@@ -29,55 +29,41 @@ internal sealed class OfdmFmSessionTuning : IDisposable
     }
 
     /// <summary>
-    /// The listener's ConfigureSession hook: attaches a freshly built session. A session that is
-    /// already live is marked for retuning at its next transition on its own stack thread, not
-    /// from the caller's thread.
+    /// The listener's ConfigureSession hook: a new session is normally Disconnected and is
+    /// attached only when it starts a link, so cached offline sessions do not stay rooted here
+    /// after the listener evicts them.
     /// </summary>
     public void ConfigureSession(Ax25Session session)
     {
         ArgumentNullException.ThrowIfNull(session);
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
             {
                 return;
             }
 
-            _original.TryAdd(session, new SessionDefaults(session.Context.K, session.Context.Srt, session.Context.T1V));
-            _tuning.Attach(session);
-            _attached.Add(session);
-            if (!string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
-            {
-                _pendingRetune.Add(session);
-            }
+            AttachLocked(session, defaults: null, pendingRetune: true);
         }
     }
 
     /// <summary>
-    /// Attaches a session that was built while another mode was running, so a mode change to
-    /// OFDM-FM keeps it. Its next transition on the stack thread applies the tuning; nothing is
-    /// written to its context from the mode-switching thread. When <paramref name="defaults"/> is
-    /// given the session's pre-OFDM-FM values are kept for a later restore.
+    /// Attaches a live session that was built while another mode was running, so a mode change
+    /// to OFDM-FM keeps it. Its next transition on the stack thread applies the tuning; nothing
+    /// is written to its context from the mode-switching thread. When <paramref name="defaults"/>
+    /// is given the session's pre-OFDM-FM values are kept for a later restore.
     /// </summary>
     public void AttachExisting(Ax25Session session, SessionDefaults? defaults = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
             {
                 return;
             }
 
-            _original.TryAdd(
-                session,
-                defaults ?? new SessionDefaults(session.Context.K, session.Context.Srt, session.Context.T1V));
-            _tuning.Attach(session);
-            _attached.Add(session);
-            if (!string.Equals(session.CurrentState, "Disconnected", StringComparison.Ordinal))
-            {
-                _pendingRetune.Add(session);
-            }
+            AttachLocked(session, defaults, pendingRetune: true);
         }
     }
 
@@ -102,8 +88,7 @@ internal sealed class OfdmFmSessionTuning : IDisposable
                     // transition has finished: the establishment chain still has to run its own
                     // SRT := Initial Default and T1V := 2 * SRT, which would undo a retune made
                     // here.
-                    _tuning.Attach(session);
-                    _attached.Add(session);
+                    AttachLocked(session, defaults: null, pendingRetune: false);
                     _retuneAtEndOfTransition[session] = true;
                     break;
                 case DataLinkDisconnectIndication:
@@ -150,8 +135,7 @@ internal sealed class OfdmFmSessionTuning : IDisposable
                 // cold exchange is not cut short by the catalogue-mode 6 s T1. This listener is
                 // not rebuilt when the station changes mode, so the tuning supplies those
                 // first-contact figures itself rather than relying on listener options.
-                _tuning.Attach(session);
-                _attached.Add(session);
+                AttachLocked(session, defaults: null, pendingRetune: false);
                 retune = true;
             }
             else if (due)
@@ -215,11 +199,24 @@ internal sealed class OfdmFmSessionTuning : IDisposable
         }
     }
 
+    private void AttachLocked(Ax25Session session, SessionDefaults? defaults, bool pendingRetune)
+    {
+        _original.TryAdd(
+            session,
+            defaults ?? new SessionDefaults(session.Context.K, session.Context.Srt, session.Context.T1V));
+        _tuning.Attach(session);
+        _attached.Add(session);
+        if (pendingRetune)
+        {
+            _pendingRetune.Add(session);
+        }
+    }
+
     private void Retune(Ax25Session session)
     {
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || !_attached.Contains(session))
             {
                 return;
             }
