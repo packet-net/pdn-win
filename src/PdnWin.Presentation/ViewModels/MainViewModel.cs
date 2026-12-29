@@ -71,6 +71,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private int _generation;
     private string? _requestedMode;
     private bool _modeSwitching;
+    private static readonly TimeSpan RxMonitorCloseGrace = TimeSpan.FromSeconds(2);
+    private RxAudioMonitor? _rxMonitor;
+    private RxAudioMonitor? _closingRxMonitor;
+    private DateTime _closingRxMonitorSince;
+    private SoundModemStation? _rxMonitorStation;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLive))]
@@ -157,6 +162,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string _lastNotice = string.Empty;
 
     [ObservableProperty]
+    private string _carrierSourceLabel = "NONE";
+
+    [ObservableProperty]
+    private string _carrierSenseDetail = "Carrier sense: none";
+
+    [ObservableProperty]
+    private string _signalText = string.Empty;
+
+    [ObservableProperty]
+    private bool _rxMonitorOn;
+
+    [ObservableProperty]
+    private double _rxMonitorDb;
+
+    private string? _lastCarrierState;
+
+    [ObservableProperty]
     private string? _hygieneWarning;
 
     /// <summary>A newer release than this one, once the update check has found it; null until then.</summary>
@@ -178,6 +200,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _hardware = hardware;
         Settings = store.Load();
         MyCall = Settings.MyCall;
+        _rxMonitorDb = Settings.Ui.RxMonitorDb;
         Modes = FmModes.All.Select(m => new ModeChoice(m.Mode, m.Description)).ToList();
         _selectedMode = Modes.FirstOrDefault(m => m.Mode == Settings.Modem.Mode) ?? Modes[0];
         if (!string.Equals(_selectedMode.Mode, Settings.Modem.Mode, StringComparison.Ordinal))
@@ -329,11 +352,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task StartOnceAsync()
     {
+        await StopAsync();
         int generation = ++_generation;
         try
         {
             _retryArmed = false;
-            await StopAsync();
             if (Simulate)
             {
                 await StartSimulatedAsync(generation);
@@ -410,7 +433,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         _simulation = await SimulatedChannel.StartAsync(Settings.Modem.Mode);
         Sessions.Console.Note($"simulator: a channel with {SimulatedChannel.NodeCall} on it; try C {SimulatedChannel.NodeCall}");
-        await RunStationAsync(_simulation.Card, generation);
+        await RunStationAsync(_simulation.Card, generation, simulated: true);
         if (DemoScript is { Count: > 0 } script)
         {
             _ = RunDemoAsync(script, generation);
@@ -436,7 +459,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private async Task RunStationAsync(ISoundCard card, int generation)
+    private async Task RunStationAsync(ISoundCard card, int generation, bool simulated = false)
     {
         var station = new SoundModemStation(card, new SoundModemStationOptions
         {
@@ -445,6 +468,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Callsign = Settings.MyCall,
             OccupiedBandwidthKhz = Settings.Modem.OfdmFmBandwidthKhz <= 0 ? null : Settings.Modem.OfdmFmBandwidthKhz,
             StateDirectory = Path.GetDirectoryName(_store.FilePath) ?? Core.AppIdentity.DataDirectory,
+            // The simulator never opens the real radio control port the operator configured.
+            CarrierSense = simulated ? new CarrierSenseSettings() : Settings.CarrierSense,
             ChannelAccess = Settings.Modem.ChannelAccess,
             Modes = FmModes.Names,
         });
@@ -453,8 +478,33 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _modeSwitching = false;
         Band.Clear();
         station.FrameHeard += frame => OnFrame(frame, generation);
-        station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
-        station.Notice += notice => OnUi(() => Note(notice));
+        station.TransmittingChanged += keyed => OnUi(() =>
+        {
+            if (generation == _generation)
+            {
+                Transmitting = keyed;
+            }
+        });
+        station.TransmittingChanged += keyed => Volatile.Read(ref _rxMonitor)?.SetMuted(keyed);
+        station.Notice += notice => OnUi(() =>
+        {
+            if (generation == _generation)
+            {
+                Note(notice);
+            }
+        });
+        try
+        {
+            await station.WhenNoticesDeliveredAsync().WaitAsync(TimeSpan.FromSeconds(1));
+            var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ui.Post(() => drained.TrySetResult());
+            await drained.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        catch (TimeoutException)
+        {
+        }
+
+        UpdateCarrierSense(announce: true);
         if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
         {
             Note(new StationNotice(NoticeLevel.Info, SoundModemStation.OfdmFmGuidance));
@@ -486,7 +536,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /// <summary>Takes the station off the air and releases the interface.</summary>
     public async Task StopAsync()
     {
+        _generation++;
         _beacon.Configure(new BeaconSettings(false, TimeSpan.FromHours(1), Callsign.Parse("BEACON"), [], string.Empty));
+        StopRxMonitor(note: false);
         Sessions.Online = false;
         SessionManager? sessions = _sessions;
         SoundModemStation? station = _station;
@@ -524,6 +576,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         LevelsAvailable = false;
         Transmitting = false;
         ChannelBusy = false;
+        CarrierSourceLabel = "NONE";
+        SignalText = string.Empty;
+        CarrierSenseDetail = "Carrier sense: none";
+        _lastCarrierState = null;
         if (Status != StationStatus.Fault)
         {
             Status = StationStatus.Offline;
@@ -632,11 +688,145 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Save(Settings with { Interface = Settings.Interface with { RenderLevelDb = Math.Round(value, 1) } });
     }
 
+    partial void OnRxMonitorDbChanged(double value)
+    {
+        double clamped = Math.Clamp(value, -40, 0);
+        if (clamped != value)
+        {
+            RxMonitorDb = clamped;
+            return;
+        }
+
+        Volatile.Read(ref _rxMonitor)?.VolumeDb = clamped;
+        if (Settings.Ui.RxMonitorDb != clamped)
+        {
+            Save(Settings with { Ui = Settings.Ui with { RxMonitorDb = clamped } });
+        }
+    }
+
     [RelayCommand]
     private void OpenSettings() => SettingsRequested?.Invoke();
 
     [RelayCommand]
     private void ShowLevelHelper() => LevelHelperRequested?.Invoke();
+
+    [RelayCommand]
+    private void ToggleRxMonitor()
+    {
+        if (_rxMonitor is not null)
+        {
+            StopRxMonitor(note: true);
+            return;
+        }
+
+        if (_station is not { } station || !IsLive)
+        {
+            Sessions.Console.Note("RX monitor: start the station first");
+            return;
+        }
+
+        if (_hardware is null)
+        {
+            Sessions.Console.Note("RX monitor: audio playback is not available on this platform");
+            return;
+        }
+
+        if (station is not IReceiveAudioFeature audio)
+        {
+            Sessions.Console.Note("RX monitor: this station does not offer receive audio");
+            return;
+        }
+
+        if (_closingRxMonitor is { } closing)
+        {
+            if (closing.Closed.IsCompleted)
+            {
+                _closingRxMonitor = null;
+            }
+            else if (DateTime.UtcNow - _closingRxMonitorSince < RxMonitorCloseGrace)
+            {
+                Sessions.Console.Note("RX monitor: the previous output is still closing");
+                return;
+            }
+            else
+            {
+                _closingRxMonitor = null;
+                Sessions.Console.Note("RX monitor: the previous output did not close; opening a new one");
+            }
+        }
+
+        try
+        {
+            var output = _hardware.OpenMonitorOutput(audio.ReceiveAudioRate);
+            RxAudioMonitor monitor;
+            try
+            {
+                monitor = new RxAudioMonitor(output, audio.ReceiveAudioRate, ex => OnUi(() => OnRxMonitorFault(ex)))
+                {
+                    VolumeDb = RxMonitorDb,
+                };
+            }
+            catch
+            {
+                try
+                {
+                    (output as IDisposable)?.Dispose();
+                }
+                catch (Exception)
+                {
+                }
+
+                throw;
+            }
+
+            monitor.SetMuted(Transmitting);
+            _rxMonitor = monitor;
+            _rxMonitorStation = station;
+            audio.ReceiveAudio += OnStationReceiveAudio;
+            RxMonitorOn = true;
+            Sessions.Console.Note("RX monitor: listening on the default output");
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Sessions.Console.Note("RX monitor: " + ex.Message);
+        }
+    }
+
+    private void OnStationReceiveAudio(ReadOnlyMemory<float> samples) =>
+        Volatile.Read(ref _rxMonitor)?.Write(samples.Span);
+
+    private void OnRxMonitorFault(Exception ex)
+    {
+        StopRxMonitor(note: false);
+        Sessions.Console.Note("RX monitor stopped: " + ex.Message);
+    }
+
+    private void StopRxMonitor(bool note)
+    {
+        RxAudioMonitor? monitor = _rxMonitor;
+        _rxMonitor = null;
+        if (_rxMonitorStation is { } station)
+        {
+            _rxMonitorStation = null;
+            if (station is IReceiveAudioFeature audio)
+            {
+                audio.ReceiveAudio -= OnStationReceiveAudio;
+            }
+        }
+
+        RxMonitorOn = false;
+        monitor?.Dispose();
+        if (monitor is not null && !monitor.Closed.IsCompleted)
+        {
+            _closingRxMonitor = monitor;
+            _closingRxMonitorSince = DateTime.UtcNow;
+        }
+
+        if (note)
+        {
+            Sessions.Console.Note("RX monitor: off");
+        }
+    }
 
     [RelayCommand]
     private Task Restart() => StartAsync();
@@ -948,6 +1138,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void FastTick()
     {
         ChannelBusy = _station is { } station && station.ChannelBusy && !Transmitting;
+        UpdateCarrierSense(announce: false);
         if (Clipping && DateTime.UtcNow > _clipUntil)
         {
             Clipping = false;
@@ -984,9 +1175,49 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void Note(StationNotice notice)
     {
         LastNotice = notice.Text;
-        if (notice.Level != NoticeLevel.Info || notice.Text.StartsWith("tx test", StringComparison.Ordinal) || notice.Text.StartsWith("mode", StringComparison.Ordinal) || notice.Text.StartsWith("ofdm-fm", StringComparison.Ordinal))
+        Sessions.Console.Note(notice.Text);
+    }
+
+    private void UpdateCarrierSense(bool announce)
+    {
+        if (_station is not ICarrierSenseFeature feature)
         {
-            Sessions.Console.Note(notice.Text);
+            return;
+        }
+
+        CarrierSenseStatus status = feature.CarrierSense;
+        CarrierSourceLabel = status.Source switch
+        {
+            CarrierSenseSource.Radio => "RADIO",
+            CarrierSenseSource.Audio => "AUDIO",
+            _ => "NONE",
+        };
+        SignalText = status.RssiDbm is double dbm
+            ? string.Create(CultureInfo.InvariantCulture, $"{dbm:0} dBm")
+            : string.Empty;
+        string unit = status.Source == CarrierSenseSource.Radio ? "dBm" : "dB";
+        string detail = "Carrier sense: " + status.Description;
+        if (status.DetectorLevelDb is double level)
+        {
+            detail += status.DetectorThresholdDb is double threshold
+                ? string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} {unit}, fires at {threshold:0.0} {unit}")
+                : string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} {unit}");
+        }
+
+        if (status.Problem is { } problem)
+        {
+            detail += " - " + problem;
+        }
+
+        CarrierSenseDetail = detail;
+        string state = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{(int)status.Source}|{status.Problem}|{(status.LinkDown ? "link down" : string.Empty)}");
+        if (announce || !string.Equals(state, _lastCarrierState, StringComparison.Ordinal))
+        {
+            _lastCarrierState = state;
+            string reason = status.Problem ?? (status.LinkDown ? "link down" : string.Empty);
+            Sessions.Console.Note("carrier sense: " + status.Description + (reason.Length > 0 ? " - " + reason : string.Empty));
         }
     }
 

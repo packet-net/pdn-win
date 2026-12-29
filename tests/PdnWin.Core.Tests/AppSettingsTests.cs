@@ -83,4 +83,57 @@ public class AppSettingsTests
         AppSettings afsk = OnAir with { Modem = OnAir.Modem with { Mode = "afsk1200" } };
         afsk.NeedsRestartFor(afsk with { Modem = afsk.Modem with { OfdmFmBandwidthKhz = 16 } }).Should().BeFalse("the cap is ignored by catalogue modes");
     }
+
+    [Fact]
+    public void Carrier_sense_defaults_to_audio_and_a_source_change_restarts_the_station()
+    {
+        new AppSettings().CarrierSense.Kind.Should().Be(CarrierSenseKind.Audio);
+        new AppSettings().CarrierSense.TaitBaud.Should().Be(28800);
+        AppSettings tait = OnAir with
+        {
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = "/dev/ttyUSB0",
+                TaitBusyAboveDbm = -75,
+            },
+        };
+        OnAir.NeedsRestartFor(tait).Should().BeTrue();
+        tait.NeedsRestartFor(tait with { CarrierSense = tait.CarrierSense with { TaitBusyAboveDbm = -80 } }).Should().BeTrue();
+    }
+
+    [Fact]
+    public void Tait_port_baud_and_threshold_from_a_file_are_normalized()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, """
+            { "MyCall": "M0LTE", "CarrierSense": { "Kind": "TaitCcdi", "TaitPort": " /dev/ttyUSB1 ",
+              "TaitBaud": 50, "TaitBusyAboveDbm": 5 } }
+            """);
+        try
+        {
+            AppSettings loaded = new SettingsStore(path).Load();
+
+            loaded.CarrierSense.Kind.Should().Be(CarrierSenseKind.TaitCcdi);
+            loaded.CarrierSense.TaitPort.Should().Be("/dev/ttyUSB1");
+            loaded.CarrierSense.TaitBaud.Should().Be(1200, "the Tait's slowest command rate is 1200");
+            loaded.CarrierSense.TaitBusyAboveDbm.Should().Be(0, "a positive threshold means DCD only");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        new CarrierSenseSettings { TaitBaud = 0 }.TaitBaud.Should().Be(28800);
+        new CarrierSenseSettings { TaitBaud = 400000 }.TaitBaud.Should().Be(115200);
+        new CarrierSenseSettings { TaitPort = "  " }.TaitPort.Should().BeNull();
+    }
+
+    [Fact]
+    public void Rx_monitor_volume_defaults_to_minus_12_db_and_never_goes_above_zero()
+    {
+        new AppSettings().Ui.RxMonitorDb.Should().Be(-12);
+        (new AppSettings().Ui with { RxMonitorDb = 6 }).RxMonitorDb.Should().Be(0);
+        (new AppSettings().Ui with { RxMonitorDb = -80 }).RxMonitorDb.Should().Be(-40);
+    }
 }

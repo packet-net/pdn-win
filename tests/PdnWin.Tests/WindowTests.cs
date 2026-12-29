@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.LogicalTree;
 using Avalonia.VisualTree;
+using M0LTE.Radio.Audio;
 using PdnWin.App;
 using PdnWin.App.Controls;
 using PdnWin.App.Views;
@@ -74,6 +75,10 @@ public sealed class WindowTests(Ui ui) : IDisposable
             model.Status.Should().Be(StationStatus.Live);
             model.StatusText.Should().Contain(FmModes.OfdmFm);
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("ofdm-fm: the modem owns channel access", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("carrier sense: FM squelch shape", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal));
+            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSenseDetail.Should().Contain("FM squelch shape");
 
             await model.ApplySettingsAsync(model.Settings with { Modem = model.Settings.Modem with { Mode = "afsk1200" } });
             model.Status.Should().Be(StationStatus.Live, "a mode change is taken on the running station");
@@ -90,6 +95,78 @@ public sealed class WindowTests(Ui ui) : IDisposable
         {
             await model.DisposeAsync();
             window.Close();
+        }
+    });
+
+    [Fact]
+    public Task Listening_to_rx_audio_plays_the_receiver_and_stops_cleanly() => ui.Run(async () =>
+    {
+        var output = new CapturingOutput(48000);
+        var hardware = new MonitorHardware(output);
+        var model = new MainViewModel(Store(new AppSettings { MyCall = "M0LTE" }), new AvaloniaUiThread(), hardware) { Simulate = true };
+        await model.StartAsync();
+        try
+        {
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeTrue();
+            for (int i = 0; i < 40 && output.Samples == 0; i++)
+            {
+                await Task.Delay(50);
+                Ui.Settle();
+            }
+
+            output.Samples.Should().BeGreaterThan(0, "received audio reaches the monitor output");
+
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeFalse();
+            output.Disposed.Should().BeTrue("stopping the monitor closes its playback output");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: listening", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: off", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await model.DisposeAsync();
+        }
+    });
+
+    [Fact]
+    public Task Stopping_a_stuck_monitor_keeps_the_closing_guard_until_the_grace_expires() => ui.Run(async () =>
+    {
+        var output = new BlockingOutput(48000);
+        var hardware = new MonitorHardware(output);
+        var model = new MainViewModel(Store(new AppSettings { MyCall = "M0LTE" }), new AvaloniaUiThread(), hardware) { Simulate = true };
+        await model.StartAsync();
+        try
+        {
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeTrue();
+            for (int i = 0; i < 100 && !output.Entered.Task.IsCompleted; i++)
+            {
+                await Task.Delay(20);
+                Ui.Settle();
+            }
+
+            output.Entered.Task.IsCompleted.Should().BeTrue("the monitor is inside a blocking write");
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeFalse();
+            output.DisposedCount.Should().Be(0, "the blocked output stays owned by its writer");
+
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeFalse("Listen is refused while the old output is still closing");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("still closing", StringComparison.Ordinal));
+
+            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            Ui.Settle();
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeTrue("after the grace a new output can be opened");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("did not close", StringComparison.Ordinal));
+        }
+        finally
+        {
+            output.Release.Set();
+            await Task.Delay(100);
+            Ui.Settle();
+            await model.DisposeAsync();
         }
     });
 
@@ -203,6 +280,105 @@ public sealed class WindowTests(Ui ui) : IDisposable
         }
 
         return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_settings_show_the_carrier_sense_source_and_edit_the_tait_fields() => ui.Run(() =>
+    {
+        var stored = new AppSettings
+        {
+            MyCall = "M0LTE",
+            Interface = new InterfaceSettings { ContainerId = "aioc", CaptureEndpointId = "in", RenderEndpointId = "out" },
+        };
+        var model = new SettingsViewModel(stored, null) { StationRunning = true };
+        var window = new SettingsWindow(model);
+        window.Show();
+        Ui.Settle();
+
+        try
+        {
+            model.CarrierSenseKind.Should().Be(CarrierSenseKind.Audio);
+            model.IsTaitCarrier.Should().BeFalse();
+            model.SaveEffect.Should().Be("Saving applies these to the running station.");
+            ComboBox source = window.GetVisualDescendants().OfType<ComboBox>()
+                .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "Carrier sense source");
+            source.SelectedItem.Should().Be(CarrierSenseKind.Audio);
+            Control port = window.GetVisualDescendants().OfType<Control>()
+                .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "Tait control port");
+            port.IsEffectivelyVisible.Should().BeFalse();
+
+            source.SelectedItem = CarrierSenseKind.TaitCcdi;
+            Ui.Settle();
+            model.CarrierSenseKind.Should().Be(CarrierSenseKind.TaitCcdi, "the picker drives the view model");
+            model.IsTaitCarrier.Should().BeTrue();
+            port.IsEffectivelyVisible.Should().BeTrue();
+            model.SaveEffect.Should().Be("Saving restarts the station, which drops any connected sessions.");
+
+            model.TaitPort = "/dev/ttyUSB0";
+            model.TaitBaud = 28800;
+            model.TaitBusyAboveDbm = -75;
+            CarrierSenseSettings built = model.Build().CarrierSense;
+            built.Kind.Should().Be(CarrierSenseKind.TaitCcdi);
+            built.TaitPort.Should().Be("/dev/ttyUSB0");
+            built.TaitBaud.Should().Be(28800);
+            built.TaitBusyAboveDbm.Should().Be(-75);
+
+            model.TaitBaud = 50;
+            model.TaitBusyAboveDbm = 5;
+            built = model.Build().CarrierSense;
+            built.TaitBaud.Should().Be(1200, "the Tait's slowest command rate is 1200");
+            built.TaitBusyAboveDbm.Should().Be(0, "a positive threshold means DCD only");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_simulator_ignores_a_configured_tait_port_and_the_carrier_lamp_stays_quiet_offline() => ui.Run(async () =>
+    {
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        var stored = new AppSettings
+        {
+            MyCall = "M0LTE",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null) { Simulate = true };
+        Ui.Settle();
+
+        try
+        {
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("carrier sense:", StringComparison.Ordinal));
+            model.CarrierSourceLabel.Should().Be("NONE");
+            await Task.Delay(250);
+            Ui.Settle();
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal),
+                "offline carrier-sense ticks are ignored");
+
+            await model.StartAsync();
+            Ui.Settle();
+            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSenseDetail.Should().Contain("FM squelch shape");
+            model.CarrierSenseDetail.Should().NotContain(missing, "the simulator never opens the configured control port");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("carrier sense: FM squelch shape", StringComparison.Ordinal));
+
+            await model.StopAsync();
+            Ui.Settle();
+            model.CarrierSourceLabel.Should().Be("NONE");
+            model.CarrierSenseDetail.Should().Be("Carrier sense: none");
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await model.DisposeAsync();
+        }
     });
 
     [Fact]
@@ -434,6 +610,69 @@ public sealed class WindowTests(Ui ui) : IDisposable
             await Gate.Task;
             return null;
         }
+
+        public IAudioOutput OpenMonitorOutput(int sampleRate) => throw new NotSupportedException();
+    }
+
+    private sealed class MonitorHardware(IAudioOutput output) : IStationHardware
+    {
+        public event Action? DevicesChanged { add { } remove { } }
+
+        public Task<DiscoveryResult> DiscoverAsync(InterfaceSettings current, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DiscoveryResult([], null, string.Empty, []));
+
+        public InterfaceSettings Suggest(InterfaceOption option, InterfaceSettings previous) => previous;
+
+        public Task<OpenedInterface?> OpenAsync(
+            InterfaceSettings settings, Action<string> note, Action<Exception> faulted, CancellationToken cancellationToken = default) =>
+            Task.FromResult<OpenedInterface?>(null);
+
+        public IAudioOutput OpenMonitorOutput(int sampleRate) => output;
+    }
+
+    private sealed class BlockingOutput(int sampleRate) : IAudioOutput, IDisposable
+    {
+        private int _disposed;
+
+        public int SampleRate { get; } = sampleRate;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ManualResetEventSlim Release { get; } = new(false);
+
+        public int DisposedCount => Volatile.Read(ref _disposed);
+
+        public void Write(ReadOnlySpan<float> samples)
+        {
+            Entered.TrySetResult();
+            Release.Wait();
+        }
+
+        public void Drain()
+        {
+        }
+
+        public void Dispose() => Interlocked.Increment(ref _disposed);
+    }
+
+    private sealed class CapturingOutput(int sampleRate) : IAudioOutput, IDisposable
+    {
+        private long _samples;
+        private volatile bool _disposed;
+
+        public int SampleRate { get; } = sampleRate;
+
+        public long Samples => Interlocked.Read(ref _samples);
+
+        public bool Disposed => _disposed;
+
+        public void Write(ReadOnlySpan<float> samples) => Interlocked.Add(ref _samples, samples.Length);
+
+        public void Drain()
+        {
+        }
+
+        public void Dispose() => _disposed = true;
     }
 
     private SettingsStore Store(AppSettings settings)

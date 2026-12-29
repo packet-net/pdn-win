@@ -165,6 +165,38 @@
                     </StackPanel>
                 </Border>
 
+                <TextBlock Text="CARRIER SENSE" Classes="section" />
+                <Border Classes="card">
+                    <StackPanel Spacing="10">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Source" Classes="label" Width="110" />
+                            <ComboBox ItemsSource="{Binding CarrierSenseKinds}" SelectedItem="{Binding CarrierSenseKind}" Width="280"
+                                      AutomationProperties.Name="Carrier sense source">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate DataType="st:CarrierSenseKind">
+                                        <TextBlock Text="{Binding Converter={x:Static local:Converters.CarrierSenseLabel}}" />
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" IsVisible="{Binding IsTaitCarrier}">
+                            <TextBlock Text="Tait port" Classes="label" Width="110" />
+                            <TextBox Text="{Binding TaitPort}" Width="180" FontFamily="{StaticResource Mono}"
+                                     AutomationProperties.Name="Tait control port" />
+                            <TextBlock Text="baud" Classes="label" Margin="14,0,6,0" />
+                            <TextBox Text="{Binding TaitBaud}" Width="70" TextAlignment="Right"
+                                     AutomationProperties.Name="Tait baud" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" IsVisible="{Binding IsTaitCarrier}">
+                            <TextBlock Text="RSSI above" Classes="label" Width="110" />
+                            <TextBox Text="{Binding TaitBusyAboveDbm}" Width="70" TextAlignment="Right"
+                                     AutomationProperties.Name="Tait RSSI threshold" />
+                            <TextBlock Text="dBm (0 = DCD only, e.g. -75)" Classes="hint" Margin="8,0,0,0" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock Classes="hint" Margin="110,0,0,0" Text="Audio reads carrier detect from the receiver's squelch quieting. A Tait TM8100/TM8200 on its CCDI control port gives its own DCD events and RSSI meter; the port needs command mode at the radio's programmed baud (28800 is the factory default), and the RSSI threshold should be measured on your own station before using it." />
+                    </StackPanel>
+                </Border>
+
                 <TextBlock Text="SESSIONS" Classes="section" />
                 <Border Classes="card">
                     <StackPanel Spacing="10">

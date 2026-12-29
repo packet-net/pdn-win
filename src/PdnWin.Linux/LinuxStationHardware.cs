@@ -1,5 +1,7 @@
 using System.IO.Ports;
+using M0LTE.Radio.Audio;
 using Packet.SoundModem.Audio;
+using Packet.SoundModem.Channel;
 using Packet.SoundModem.Linux;
 using PdnWin.Core.Settings;
 using PdnWin.Hosting;
@@ -73,6 +75,10 @@ public sealed class LinuxStationHardware : IStationHardware, IDisposable
         ArgumentNullException.ThrowIfNull(faulted);
         return await Task.Run(() => Open(settings, note, faulted), cancellationToken).ConfigureAwait(false);
     }
+
+    /// <inheritdoc />
+    public IAudioOutput OpenMonitorOutput(int sampleRate) =>
+        new AlsaAudioOutput("default", sampleRate);
 
     /// <inheritdoc />
     public void Dispose() => _watcher.Dispose();
