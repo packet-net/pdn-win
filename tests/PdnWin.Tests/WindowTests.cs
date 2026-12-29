@@ -75,7 +75,8 @@ public sealed class WindowTests(Ui ui) : IDisposable
             model.Status.Should().Be(StationStatus.Live);
             model.StatusText.Should().Contain(FmModes.OfdmFm);
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("ofdm-fm: the modem owns channel access", StringComparison.Ordinal));
-            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("carrier sense:", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("carrier sense: FM squelch shape", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal));
             model.CarrierSourceLabel.Should().Be("AUDIO");
             model.CarrierSenseDetail.Should().Contain("FM squelch shape");
 
@@ -242,7 +243,12 @@ public sealed class WindowTests(Ui ui) : IDisposable
     [Fact]
     public Task The_settings_show_the_carrier_sense_source_and_edit_the_tait_fields() => ui.Run(() =>
     {
-        var model = new SettingsViewModel(new AppSettings(), null);
+        var stored = new AppSettings
+        {
+            MyCall = "M0LTE",
+            Interface = new InterfaceSettings { ContainerId = "aioc", CaptureEndpointId = "in", RenderEndpointId = "out" },
+        };
+        var model = new SettingsViewModel(stored, null) { StationRunning = true };
         var window = new SettingsWindow(model);
         window.Show();
         Ui.Settle();
@@ -251,14 +257,20 @@ public sealed class WindowTests(Ui ui) : IDisposable
         {
             model.CarrierSenseKind.Should().Be(CarrierSenseKind.Audio);
             model.IsTaitCarrier.Should().BeFalse();
+            model.SaveEffect.Should().Be("Saving applies these to the running station.");
+            ComboBox source = window.GetVisualDescendants().OfType<ComboBox>()
+                .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "Carrier sense source");
+            source.SelectedItem.Should().Be(CarrierSenseKind.Audio);
             Control port = window.GetVisualDescendants().OfType<Control>()
                 .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "Tait control port");
             port.IsEffectivelyVisible.Should().BeFalse();
 
-            model.CarrierSenseKind = CarrierSenseKind.TaitCcdi;
+            source.SelectedItem = CarrierSenseKind.TaitCcdi;
             Ui.Settle();
+            model.CarrierSenseKind.Should().Be(CarrierSenseKind.TaitCcdi, "the picker drives the view model");
             model.IsTaitCarrier.Should().BeTrue();
             port.IsEffectivelyVisible.Should().BeTrue();
+            model.SaveEffect.Should().Be("Saving restarts the station, which drops any connected sessions.");
 
             model.TaitPort = "/dev/ttyUSB0";
             model.TaitBaud = 28800;
@@ -272,7 +284,7 @@ public sealed class WindowTests(Ui ui) : IDisposable
             model.TaitBaud = 50;
             model.TaitBusyAboveDbm = 5;
             built = model.Build().CarrierSense;
-            built.TaitBaud.Should().Be(300);
+            built.TaitBaud.Should().Be(1200, "the Tait's slowest command rate is 1200");
             built.TaitBusyAboveDbm.Should().Be(0, "a positive threshold means DCD only");
         }
         finally
@@ -281,6 +293,50 @@ public sealed class WindowTests(Ui ui) : IDisposable
         }
 
         return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_simulator_ignores_a_configured_tait_port_and_the_carrier_lamp_stays_quiet_offline() => ui.Run(async () =>
+    {
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        var stored = new AppSettings
+        {
+            MyCall = "M0LTE",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null) { Simulate = true };
+        Ui.Settle();
+
+        try
+        {
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("carrier sense:", StringComparison.Ordinal));
+            model.CarrierSourceLabel.Should().Be("AUDIO");
+            await Task.Delay(250);
+            Ui.Settle();
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal),
+                "offline carrier-sense ticks are ignored");
+
+            await model.StartAsync();
+            Ui.Settle();
+            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSenseDetail.Should().Contain("FM squelch shape");
+            model.CarrierSenseDetail.Should().NotContain(missing, "the simulator never opens the configured control port");
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("carrier sense: FM squelch shape", StringComparison.Ordinal));
+
+            await model.StopAsync();
+            Ui.Settle();
+            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSenseDetail.Should().Be("Carrier sense: none");
+            model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await model.DisposeAsync();
+        }
     });
 
     [Fact]

@@ -349,11 +349,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task StartOnceAsync()
     {
+        await StopAsync();
         int generation = ++_generation;
         try
         {
             _retryArmed = false;
-            await StopAsync();
             if (Simulate)
             {
                 await StartSimulatedAsync(generation);
@@ -430,7 +430,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         _simulation = await SimulatedChannel.StartAsync(Settings.Modem.Mode);
         Sessions.Console.Note($"simulator: a channel with {SimulatedChannel.NodeCall} on it; try C {SimulatedChannel.NodeCall}");
-        await RunStationAsync(_simulation.Card, generation);
+        await RunStationAsync(_simulation.Card, generation, simulated: true);
         if (DemoScript is { Count: > 0 } script)
         {
             _ = RunDemoAsync(script, generation);
@@ -456,7 +456,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private async Task RunStationAsync(ISoundCard card, int generation)
+    private async Task RunStationAsync(ISoundCard card, int generation, bool simulated = false)
     {
         var station = new SoundModemStation(card, new SoundModemStationOptions
         {
@@ -465,7 +465,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Callsign = Settings.MyCall,
             OccupiedBandwidthKhz = Settings.Modem.OfdmFmBandwidthKhz <= 0 ? null : Settings.Modem.OfdmFmBandwidthKhz,
             StateDirectory = Path.GetDirectoryName(_store.FilePath) ?? Core.AppIdentity.DataDirectory,
-            CarrierSense = Settings.CarrierSense,
+            // The simulator never opens the real radio control port the operator configured.
+            CarrierSense = simulated ? new CarrierSenseSettings() : Settings.CarrierSense,
             ChannelAccess = Settings.Modem.ChannelAccess,
             Modes = FmModes.Names,
         });
@@ -474,9 +475,21 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _modeSwitching = false;
         Band.Clear();
         station.FrameHeard += frame => OnFrame(frame, generation);
-        station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
+        station.TransmittingChanged += keyed => OnUi(() =>
+        {
+            if (generation == _generation)
+            {
+                Transmitting = keyed;
+            }
+        });
         station.TransmittingChanged += keyed => Volatile.Read(ref _rxMonitor)?.SetMuted(keyed);
-        station.Notice += notice => OnUi(() => Note(notice));
+        station.Notice += notice => OnUi(() =>
+        {
+            if (generation == _generation)
+            {
+                Note(notice);
+            }
+        });
         UpdateCarrierSense(announce: true);
         if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
         {
@@ -509,6 +522,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /// <summary>Takes the station off the air and releases the interface.</summary>
     public async Task StopAsync()
     {
+        _generation++;
         _beacon.Configure(new BeaconSettings(false, TimeSpan.FromHours(1), Callsign.Parse("BEACON"), [], string.Empty));
         StopRxMonitor(note: false);
         Sessions.Online = false;
@@ -1111,9 +1125,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void UpdateCarrierSense(bool announce)
     {
-        CarrierSenseStatus status = _station is ICarrierSenseFeature feature
-            ? feature.CarrierSense
-            : new CarrierSenseStatus(CarrierSenseSource.None, "no station");
+        if (_station is not ICarrierSenseFeature feature)
+        {
+            return;
+        }
+
+        CarrierSenseStatus status = feature.CarrierSense;
         CarrierSourceLabel = status.Source switch
         {
             CarrierSenseSource.Radio => "RADIO",
@@ -1123,12 +1140,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         SignalText = status.RssiDbm is double dbm
             ? string.Create(CultureInfo.InvariantCulture, $"{dbm:0} dBm")
             : string.Empty;
+        string unit = status.Source == CarrierSenseSource.Radio ? "dBm" : "dB";
         string detail = "Carrier sense: " + status.Description;
         if (status.DetectorLevelDb is double level)
         {
             detail += status.DetectorThresholdDb is double threshold
-                ? string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} dB, fires at {threshold:0.0} dB")
-                : string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} dB");
+                ? string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} {unit}, fires at {threshold:0.0} {unit}")
+                : string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} {unit}");
         }
 
         if (status.Problem is { } problem)
@@ -1137,11 +1155,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         CarrierSenseDetail = detail;
-        string state = status.Problem ?? (status.LinkDown ? "link down" : string.Empty);
+        string state = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{(int)status.Source}|{status.Problem}|{(status.LinkDown ? "link down" : string.Empty)}");
         if (announce || !string.Equals(state, _lastCarrierState, StringComparison.Ordinal))
         {
             _lastCarrierState = state;
-            Sessions.Console.Note("carrier sense: " + status.Description + (state.Length > 0 ? " - " + state : string.Empty));
+            string reason = status.Problem ?? (status.LinkDown ? "link down" : string.Empty);
+            Sessions.Console.Note("carrier sense: " + status.Description + (reason.Length > 0 ? " - " + reason : string.Empty));
         }
     }
 

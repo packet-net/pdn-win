@@ -226,6 +226,8 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         lock (notices)
         {
             notices.Should().Contain(n => n.StartsWith("ofdm-fm:", StringComparison.Ordinal));
+            notices.Should().Contain(n => n.StartsWith("ofdm-fm: Measured", StringComparison.Ordinal),
+                "the measured-signal detail trace is not filtered out by the host's default Flow level");
         }
 
         // Switching mode with a live session keeps it: the session's pre-OFDM-FM timers are

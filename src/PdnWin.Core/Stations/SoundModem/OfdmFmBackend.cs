@@ -16,21 +16,27 @@ namespace PdnWin.Core.Stations.SoundModem;
 /// </summary>
 internal sealed class OfdmFmBackend : IDisposable
 {
+    // Detail trace can produce a handful of lines per burst; on a busy channel that would soon
+    // fill the console, so Detail lines are token-bucketed and the omission is said once.
+    private const double TraceLinesPerSecond = 12;
+    private const double TraceBurst = 60;
+
     private readonly Channel<(byte[] Frame, DateTimeOffset At)> _monitor = Channel.CreateUnbounded<(byte[], DateTimeOffset)>();
-    private readonly Channel<StationNotice> _diagnostics = Channel.CreateBounded<StationNotice>(
-        new BoundedChannelOptions(2048) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     private readonly Action<HeardFrame> _frameHeard;
     private readonly Action<Exception>? _monitorFaulted;
     private readonly Action<StationNotice>? _diagnosticSink;
     private readonly TimeProvider _time;
     private readonly Task _monitorPump;
-    private readonly Task _diagnosticPump;
     private readonly Lock _reportGate = new();
+    private readonly Lock _traceGate = new();
     private DateTimeOffset _lastCompleted;
     private HashSet<string> _reportedFrames = [];
     private Exception? _lastFailure;
     private int _monitorFaultedOnce;
-    private bool _disposed;
+    private double _traceTokens = TraceBurst;
+    private DateTimeOffset _traceRefilled;
+    private int _traceSuppressed;
+    private volatile bool _disposed;
 
     public OfdmFmBackend(
         OfdmFmStationHost host,
@@ -57,13 +63,14 @@ internal sealed class OfdmFmBackend : IDisposable
         _frameHeard = frameHeard;
         _monitorFaulted = monitorFaulted;
         _diagnosticSink = diagnosticSink;
+        _traceRefilled = time.GetUtcNow();
         Port.FrameReceived += OnFrameReceived;
         Host.Trace += OnTrace;
         Host.LinkState += OnLinkState;
-        Host.BurstNotDecoded += OnBurstNotDecoded;
-        Host.ModemSent += OnModemSent;
+        // The README promises the measured signal, speed and format choices, lead learning and
+        // hiss-floor hints; those are Detail lines, and the host filters to Flow until told.
+        Host.TraceLevel = TraceLevel.Detail;
         _monitorPump = Task.Run(MonitorLoop);
-        _diagnosticPump = Task.Run(DiagnosticLoop);
     }
 
     public OfdmFmStationHost Host { get; }
@@ -123,10 +130,7 @@ internal sealed class OfdmFmBackend : IDisposable
             Port.FrameReceived -= OnFrameReceived;
             Host.Trace -= OnTrace;
             Host.LinkState -= OnLinkState;
-            Host.BurstNotDecoded -= OnBurstNotDecoded;
-            Host.ModemSent -= OnModemSent;
             _monitor.Writer.TryComplete();
-            _diagnostics.Writer.TryComplete();
             try
             {
                 Sessions.Dispose();
@@ -169,14 +173,6 @@ internal sealed class OfdmFmBackend : IDisposable
             catch (TimeoutException)
             {
             }
-
-            try
-            {
-                await _diagnosticPump.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-            }
         }
     }
 
@@ -187,11 +183,77 @@ internal sealed class OfdmFmBackend : IDisposable
     private void OnFrameReceived(byte[] frame) =>
         _monitor.Writer.TryWrite((frame, _time.GetUtcNow()));
 
-    private void OnTrace(TraceEvent line) => Enqueue(line.Text);
+    private void OnTrace(TraceEvent line)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (line.Level == TraceLevel.Flow)
+        {
+            FlushSuppressed();
+            Enqueue(line.Text);
+            return;
+        }
+
+        string? summary = null;
+        lock (_traceGate)
+        {
+            DateTimeOffset now = _time.GetUtcNow();
+            double elapsed = (now - _traceRefilled).TotalSeconds;
+            if (elapsed > 0)
+            {
+                _traceRefilled = now;
+                _traceTokens = Math.Min(TraceBurst, _traceTokens + (elapsed * TraceLinesPerSecond));
+            }
+
+            if (_traceTokens < 1.0)
+            {
+                _traceSuppressed++;
+                return;
+            }
+
+            _traceTokens -= 1.0;
+            if (_traceSuppressed > 0)
+            {
+                summary = SuppressedSummary(_traceSuppressed);
+                _traceSuppressed = 0;
+            }
+        }
+
+        if (summary is not null)
+        {
+            Enqueue("(" + summary + ")");
+        }
+
+        Enqueue(line.Text);
+    }
+
+    private void FlushSuppressed()
+    {
+        string? summary = null;
+        lock (_traceGate)
+        {
+            if (_traceSuppressed > 0)
+            {
+                summary = SuppressedSummary(_traceSuppressed);
+                _traceSuppressed = 0;
+            }
+        }
+
+        if (summary is not null)
+        {
+            Enqueue("(" + summary + ")");
+        }
+    }
+
+    private static string SuppressedSummary(int count) =>
+        string.Create(CultureInfo.InvariantCulture, $"{count} modem trace lines not shown");
 
     private void OnLinkState(LinkStateEvent e)
     {
-        if (e.Address.IsEveryone || e.Address.IsKeyOnly || e.Address.Bytes.IsEmpty)
+        if (_disposed || e.Address.IsEveryone || e.Address.IsKeyOnly || e.Address.Bytes.IsEmpty)
         {
             return;
         }
@@ -230,47 +292,25 @@ internal sealed class OfdmFmBackend : IDisposable
             $"{peer} {rate}, {back}, {e.DatagramRoom} bytes a burst, {knowledge}, {e.AgeSeconds:0} s old, {path}"));
     }
 
-    private void OnBurstNotDecoded(BurstNotDecodedEvent e)
+    private void Enqueue(string text)
     {
-        string peer = Encoding.ASCII.GetString(e.Address.Bytes);
-        Enqueue(peer + " heard a burst from us and could not decode it");
-    }
-
-    private void OnModemSent(ModemSentEvent e)
-    {
-        if (e.Kind == ModemSentKind.Clash)
+        if (_disposed)
         {
-            Enqueue("station number clash, moving to another number");
+            return;
         }
-    }
 
-    private void Enqueue(string text) =>
-        _diagnostics.Writer.TryWrite(new StationNotice(NoticeLevel.Info, "ofdm-fm: " + text));
-
-    private static string Kbit(double bitsPerSecond) =>
-        (bitsPerSecond / 1000.0).ToString(bitsPerSecond < 1000 ? "0.00" : "0.0", CultureInfo.InvariantCulture);
-
-    private async Task DiagnosticLoop()
-    {
         try
         {
-            await foreach (StationNotice notice in _diagnostics.Reader.ReadAllAsync().ConfigureAwait(false))
-            {
-                try
-                {
-                    _diagnosticSink?.Invoke(notice);
-                }
-                catch (Exception)
-                {
-                    // A UI subscriber's fault must not end the modem's diagnostic pump.
-                }
-            }
+            _diagnosticSink?.Invoke(new StationNotice(NoticeLevel.Info, "ofdm-fm: " + text));
         }
         catch (Exception)
         {
-            // The channel was completed or the pipeline is being torn down.
+            // A console subscriber's fault must not end the modem's diagnostics.
         }
     }
+
+    private static string Kbit(double bitsPerSecond) =>
+        (bitsPerSecond / 1000.0).ToString(bitsPerSecond < 1000 ? "0.00" : "0.0", CultureInfo.InvariantCulture);
 
     private async Task MonitorLoop()
     {

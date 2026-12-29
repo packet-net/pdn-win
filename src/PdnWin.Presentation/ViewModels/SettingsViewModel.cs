@@ -309,9 +309,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             CarrierSense = new CarrierSenseSettings
             {
                 Kind = CarrierSenseKind,
-                TaitPort = string.IsNullOrWhiteSpace(TaitPort) ? null : TaitPort.Trim(),
-                TaitBaud = Math.Clamp(TaitBaud <= 0 ? 28800 : TaitBaud, 300, 115200),
-                TaitBusyAboveDbm = TaitBusyAboveDbm < 0 ? TaitBusyAboveDbm : 0,
+                TaitPort = TaitPort,
+                TaitBaud = TaitBaud,
+                TaitBusyAboveDbm = TaitBusyAboveDbm,
             },
         };
     }

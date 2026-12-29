@@ -72,6 +72,37 @@ public class OfdmFmOptionTests
     }
 
     [Fact]
+    public async Task A_warning_raised_while_the_station_is_constructed_reaches_a_later_subscriber()
+    {
+        using var toRadio = new AudioWire(48000);
+        using var fromRadio = new AudioWire(48000);
+        var card = new WiredSoundCard("construction", fromRadio, toRadio);
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        await using var station = new SoundModemStation(card, new SoundModemStationOptions
+        {
+            Mode = "afsk1200",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        });
+        var warning = new TaskCompletionSource<StationNotice>();
+        station.Notice += notice =>
+        {
+            if (notice.Text.Contains(missing, StringComparison.Ordinal))
+            {
+                warning.TrySetResult(notice);
+            }
+        };
+
+        StationNotice raised = await warning.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        raised.Level.Should().Be(NoticeLevel.Warning);
+        raised.Text.Should().Contain("cannot open");
+        station.CarrierSense.LinkDown.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task A_quiet_input_in_ofdm_fm_warns_that_carrier_sense_needs_hiss()
     {
         using var toRadio = new AudioWire(48000);

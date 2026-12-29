@@ -87,14 +87,27 @@ public sealed record CarrierSenseSettings
     public CarrierSenseKind Kind { get; init; } = CarrierSenseKind.Audio;
 
     /// <summary>The Tait radio's CCDI serial port (for example /dev/ttyUSB0 or COM4).</summary>
-    public string? TaitPort { get; init; }
+    public string? TaitPort
+    {
+        get;
+        init => field = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
 
-    /// <summary>The Tait control port's speed. 28800 is the factory default.</summary>
-    public int TaitBaud { get; init; } = 28800;
+    /// <summary>The Tait control port's speed, 1200 to 115200 (the radio's programmed rate); 28800
+    /// is the factory default.</summary>
+    public int TaitBaud
+    {
+        get;
+        init => field = value <= 0 ? 28800 : Math.Clamp(value, 1200, 115200);
+    } = 28800;
 
     /// <summary>Also call the channel busy when the Tait's RSSI is above this many dBm; 0 means
-    /// the radio's DCD events alone.</summary>
-    public int TaitBusyAboveDbm { get; init; }
+    /// the radio's DCD events alone (a positive value is clamped to 0).</summary>
+    public int TaitBusyAboveDbm
+    {
+        get;
+        init => field = value < 0 ? value : 0;
+    }
 }
 
 /// <summary>Which devices make up the radio interface.</summary>

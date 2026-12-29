@@ -113,6 +113,11 @@ public sealed class SoundModemStation :
     private OfdmFmSessionTuning? _sessionTuning;
     private int _ofdmLowLevelNoticed;
     private int _ofdmLowLevelRun;
+    private readonly object _noticeGate = new();
+    private readonly Queue<StationNotice> _notices = new();
+    private Action<StationNotice>? _notice;
+    private Thread? _noticeThread;
+    private bool _noticeStopped;
 
     // Carrier sense from the shape of the receiver's audio, fed at the card's rate. See Build.
     private readonly FmShapeBusyDetector? _carrierSense;
@@ -152,8 +157,11 @@ public sealed class SoundModemStation :
         if (_carrierSenseSettings.Kind == CarrierSenseKind.TaitCcdi
             && !string.IsNullOrWhiteSpace(_carrierSenseSettings.TaitPort))
         {
-            _radioCarrier = RadioCarrier.Open(_carrierSenseSettings, line =>
-                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, line)));
+            _radioCarrier = RadioCarrier.Open(
+                _carrierSenseSettings,
+                line => RaiseNotice(new StationNotice(NoticeLevel.Warning, line)),
+                _carrierSense,
+                _time);
         }
 
         try
@@ -170,6 +178,8 @@ public sealed class SoundModemStation :
 
         _rxPump = new Thread(ReceivePump) { IsBackground = true, Name = "soundmodem-rx" };
         _rxPump.Start();
+        _noticeThread = new Thread(NoticePump) { IsBackground = true, Name = "soundmodem-notice" };
+        _noticeThread.Start();
     }
 
     /// <inheritdoc />
@@ -177,12 +187,28 @@ public sealed class SoundModemStation :
     {
         get
         {
+            BusyReading? audioReading = _carrierSense?.BusyReading;
+            string audioDescription = _carrierSense is not null
+                ? "FM squelch shape from the receiver audio"
+                : "in-band energy (card below 48 kHz)";
             if (_radioCarrier is { Opened: true } radio)
             {
-                BusyReading? reading = radio.BusyReading;
+                if (radio.RadioBusy is not null)
+                {
+                    BusyReading? reading = radio.BusyReading;
+                    return new CarrierSenseStatus(
+                        CarrierSenseSource.Radio, radio.Description, radio.LastRssiDbm,
+                        reading?.LevelDb, reading?.ThresholdDb, radio.LinkDown, radio.Problem);
+                }
+
                 return new CarrierSenseStatus(
-                    CarrierSenseSource.Radio, radio.Description, radio.LastRssiDbm,
-                    reading?.LevelDb, reading?.ThresholdDb, radio.LinkDown, radio.Problem);
+                    _carrierSense is not null ? CarrierSenseSource.Audio : CarrierSenseSource.None,
+                    audioDescription,
+                    radio.LastRssiDbm,
+                    audioReading?.LevelDb,
+                    audioReading?.ThresholdDb,
+                    radio.LinkDown,
+                    radio.Problem ?? $"{radio.Port}: waiting for the radio's first carrier report; using audio");
             }
 
             string? problem = null;
@@ -193,14 +219,12 @@ public sealed class SoundModemStation :
                     : "Tait CCDI selected but no control port is set; using audio";
             }
 
-            BusyReading? audioReading = _carrierSense?.BusyReading;
             return new CarrierSenseStatus(
                 _carrierSense is not null ? CarrierSenseSource.Audio : CarrierSenseSource.None,
-                _carrierSense is not null
-                    ? "FM squelch shape from the receiver audio"
-                    : "in-band energy (card below 48 kHz)",
+                audioDescription,
                 DetectorLevelDb: audioReading?.LevelDb,
                 DetectorThresholdDb: audioReading?.ThresholdDb,
+                LinkDown: _radioCarrier is { } down && down.LinkDown,
                 Problem: problem);
         }
     }
@@ -245,7 +269,24 @@ public sealed class SoundModemStation :
     public event Action<bool>? TransmittingChanged;
 
     /// <inheritdoc />
-    public event Action<StationNotice>? Notice;
+    public event Action<StationNotice>? Notice
+    {
+        add
+        {
+            lock (_noticeGate)
+            {
+                _notice += value;
+                Monitor.PulseAll(_noticeGate);
+            }
+        }
+        remove
+        {
+            lock (_noticeGate)
+            {
+                _notice -= value;
+            }
+        }
+    }
 
     /// <inheritdoc />
     public event Action<SpectrumLine>? SpectrumLine;
@@ -295,10 +336,10 @@ public sealed class SoundModemStation :
             }
 
             await old.DisposeResourcesAsync().ConfigureAwait(false);
-            Notice?.Invoke(new StationNotice(NoticeLevel.Info, $"mode {mode}, {DspRate} Hz DSP"));
+            RaiseNotice(new StationNotice(NoticeLevel.Info, $"mode {mode}, {DspRate} Hz DSP"));
             if (string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal))
             {
-                Notice?.Invoke(new StationNotice(NoticeLevel.Info, OfdmFmGuidance));
+                RaiseNotice(new StationNotice(NoticeLevel.Info, OfdmFmGuidance));
             }
         }
         finally
@@ -437,21 +478,21 @@ public sealed class SoundModemStation :
             // uses the same peak or the Bessel null would set its deviation low.
             double peak = pipeline.OfdmBackend is not null ? 0.95 : 0.8;
             var tone = new TestTone(tones, peakAmplitude: peak, rate, seconds);
-            Notice?.Invoke(new StationNotice(NoticeLevel.Info,
+            RaiseNotice(new StationNotice(NoticeLevel.Info,
                 $"tx test: {(request.TwoTone ? "two-tone 700+1900 Hz" : $"one tone {tones[0]:0} Hz")}, {seconds:0.0} s"));
             await pipeline.Channel.EnqueueTransmit(
                     _ => tone.Render(),
-                    rejected: ex => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "tx test refused: " + ex.Message)),
+                    rejected: ex => RaiseNotice(new StationNotice(NoticeLevel.Warning, "tx test refused: " + ex.Message)),
                     source: tone,
                     withdraw: stop.Token,
                     stopEarly: () => stop.IsCancellationRequested)
                 .WaitAsync(TimeSpan.FromSeconds(seconds + 90), _time, CancellationToken.None)
                 .ConfigureAwait(false);
-            Notice?.Invoke(new StationNotice(NoticeLevel.Info, stop.IsCancellationRequested ? "tx test: stopped" : "tx test: done"));
+            RaiseNotice(new StationNotice(NoticeLevel.Info, stop.IsCancellationRequested ? "tx test: stopped" : "tx test: done"));
         }
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
-            Notice?.Invoke(new StationNotice(NoticeLevel.Info, "tx test: stopped before it went out"));
+            RaiseNotice(new StationNotice(NoticeLevel.Info, "tx test: stopped before it went out"));
         }
         finally
         {
@@ -565,8 +606,80 @@ public sealed class SoundModemStation :
         }
         finally
         {
+            StopNoticePump();
             _modeSwitch.Release();
         }
+    }
+
+    private void RaiseNotice(StationNotice notice)
+    {
+        lock (_noticeGate)
+        {
+            if (_noticeStopped)
+            {
+                return;
+            }
+
+            _notices.Enqueue(notice);
+            Monitor.PulseAll(_noticeGate);
+        }
+    }
+
+    private void NoticePump()
+    {
+        while (true)
+        {
+            StationNotice notice;
+            Action<StationNotice>? handler;
+            lock (_noticeGate)
+            {
+                while (!_noticeStopped && (_notice is null || _notices.Count == 0))
+                {
+                    Monitor.Wait(_noticeGate);
+                }
+
+                if (_noticeStopped)
+                {
+                    return;
+                }
+
+                handler = _notice;
+                notice = _notices.Dequeue();
+            }
+
+            if (handler is null)
+            {
+                continue;
+            }
+
+            foreach (Action<StationNotice> subscriber in handler.GetInvocationList())
+            {
+                try
+                {
+                    subscriber(notice);
+                }
+                catch (Exception)
+                {
+                    // A subscriber's fault must not stop other subscribers or the station.
+                }
+            }
+        }
+    }
+
+    private void StopNoticePump()
+    {
+        lock (_noticeGate)
+        {
+            if (_noticeStopped)
+            {
+                return;
+            }
+
+            _noticeStopped = true;
+            Monitor.PulseAll(_noticeGate);
+        }
+
+        _noticeThread?.Join(TimeSpan.FromSeconds(1));
     }
 
     internal double? OccupiedBandwidthKhz => _occupiedBandwidthKhz;
@@ -659,7 +772,7 @@ public sealed class SoundModemStation :
                 {
                     string path = Path.Combine(_stateDirectory!, "ofdm-fm", IdentificationNote.FileName(identity, _card.Name));
                     note = new IdentificationNote(
-                        path, _time, line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line)));
+                        path, _time, line => RaiseNotice(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line)));
                 }
 
                 ofdmHost = new OfdmFmStationHost(channel, new Random(), new OfdmFmStationHostOptions
@@ -670,7 +783,7 @@ public sealed class SoundModemStation :
                     LastIdentification = note?.Read(),
                     OccupiedBandwidthKhz = _occupiedBandwidthKhz,
                 });
-                ofdmHost.Notice += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
+                ofdmHost.Notice += line => RaiseNotice(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
                 if (note is not null)
                 {
                     IdentificationNote identNote = note;
@@ -695,9 +808,9 @@ public sealed class SoundModemStation :
                 ofdmFrames = new ModemAx25Transport(ofdmPort, ofdmHost, _time);
                 ofdmBackend = new OfdmFmBackend(
                     ofdmHost, ofdmTuning, ofdmPort, ofdmFrames, _time, frame => FrameHeard?.Invoke(frame),
-                    ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "monitor: " + ex.Message)),
-                    notice => Notice?.Invoke(notice));
-                ofdmFrames.Warning += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
+                    ex => RaiseNotice(new StationNotice(NoticeLevel.Error, "monitor: " + ex.Message)),
+                    notice => RaiseNotice(notice));
+                ofdmFrames.Warning += line => RaiseNotice(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
             }
             else
             {
@@ -716,9 +829,9 @@ public sealed class SoundModemStation :
                 _keyed = keyed;
                 TransmittingChanged?.Invoke(keyed);
             };
-            channel.PttFailed += ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
+            channel.PttFailed += ex => RaiseNotice(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
             channel.TransmitRejected += (_, _, ex) =>
-                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+                RaiseNotice(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
 
             long lineBase = _pipeline?.Waterfall.NextLineIndex ?? 0;
             WaterfallSource? waterfall = null;
@@ -778,7 +891,7 @@ public sealed class SoundModemStation :
         }
         catch (Exception ex)
         {
-            Notice?.Invoke(new StationNotice(NoticeLevel.Error, "transmitter stopped: " + ex.Message));
+            RaiseNotice(new StationNotice(NoticeLevel.Error, "transmitter stopped: " + ex.Message));
         }
     }
 
@@ -828,7 +941,7 @@ public sealed class SoundModemStation :
                         return;
                     }
 
-                    Notice?.Invoke(new StationNotice(NoticeLevel.Error, $"{_card.Name}: the audio input has stopped"));
+                    RaiseNotice(new StationNotice(NoticeLevel.Error, $"{_card.Name}: the audio input has stopped"));
                     return;
                 }
 
@@ -884,14 +997,13 @@ public sealed class SoundModemStation :
                     InputLevel?.Invoke(new LevelReading(level.PeakDbFs, level.RmsDbFs, level.Clipped));
                     if (_pipeline.OfdmBackend is not null && level.RmsDbFs < ReceiveLevelSetter.MinimumUsableDbfs)
                     {
-                        // Wait for three readings and only latch once a subscriber is present, so
-                        // a notice handler attached after construction cannot miss the one warning.
-                        Action<StationNotice>? notice = Notice;
+                        // Three readings, latched once. Raised through the notice queue, which
+                        // holds it until a subscriber attaches, so construction-time and early
+                        // warnings are not lost.
                         if (Interlocked.Increment(ref _ofdmLowLevelRun) >= 3
-                            && notice is not null
                             && Interlocked.CompareExchange(ref _ofdmLowLevelNoticed, 1, 0) == 0)
                         {
-                            notice(new StationNotice(NoticeLevel.Warning, string.Create(
+                            RaiseNotice(new StationNotice(NoticeLevel.Warning, string.Create(
                                 System.Globalization.CultureInfo.InvariantCulture,
                                 $"ofdm-fm: input is quiet ({level.RmsDbFs:0} dBFS rms): open the squelch and set the receiver hiss around -24 dBFS rms with the Levels helper, or carrier sense may not clear")));
                         }
@@ -905,7 +1017,7 @@ public sealed class SoundModemStation :
         }
         catch (Exception ex) when (!_stopping.IsCancellationRequested)
         {
-            Notice?.Invoke(new StationNotice(NoticeLevel.Error, "receive stopped: " + ex.Message));
+            RaiseNotice(new StationNotice(NoticeLevel.Error, "receive stopped: " + ex.Message));
         }
         catch (Exception)
         {
@@ -1109,7 +1221,7 @@ public sealed class SoundModemStation :
         {
             if (backend.ShouldReportFailure(ex))
             {
-                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+                RaiseNotice(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
             }
 
             throw;

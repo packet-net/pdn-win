@@ -5,68 +5,200 @@ using PdnWin.Core.Settings;
 
 namespace PdnWin.Core.Stations.SoundModem;
 
+/// <summary>The Tait calls <see cref="RadioCarrier"/> needs, behind a seam a test can script.</summary>
+internal interface IRadioCarrierDevice : IAsyncDisposable
+{
+    RadioCapabilities Capabilities { get; }
+
+    bool? ChannelBusy { get; }
+
+    TaitProtocolMode Mode { get; }
+
+    TaitConnectionState ConnectionState { get; }
+
+    event EventHandler<CarrierSenseChange>? CarrierSenseChanged;
+
+    ValueTask<float> ReadRssiDbmAsync(CancellationToken cancellationToken = default);
+
+    Task SetProgressMessagesAsync(bool enable, CancellationToken cancellationToken = default);
+}
+
+/// <summary>A <see cref="TaitCcdiRadio"/> as <see cref="IRadioCarrierDevice"/>.</summary>
+internal sealed class TaitRadioCarrierDevice(TaitCcdiRadio radio) : IRadioCarrierDevice
+{
+    public RadioCapabilities Capabilities => radio.Capabilities;
+
+    public bool? ChannelBusy => radio.ChannelBusy;
+
+    public TaitProtocolMode Mode => radio.Mode;
+
+    public TaitConnectionState ConnectionState => radio.ConnectionState;
+
+    public event EventHandler<CarrierSenseChange>? CarrierSenseChanged
+    {
+        add => radio.CarrierSenseChanged += value;
+        remove => radio.CarrierSenseChanged -= value;
+    }
+
+    public ValueTask<float> ReadRssiDbmAsync(CancellationToken cancellationToken = default) =>
+        radio.ReadRssiDbmAsync(cancellationToken);
+
+    public Task SetProgressMessagesAsync(bool enable, CancellationToken cancellationToken = default) =>
+        radio.SetProgressMessagesAsync(enable, cancellationToken);
+
+    public ValueTask DisposeAsync() => radio.DisposeAsync();
+}
+
+/// <summary>How often <see cref="RadioCarrier"/> polls and checks its radio; testable timing.</summary>
+internal sealed record RadioCarrierTiming
+{
+    public static readonly RadioCarrierTiming Default = new();
+
+    /// <summary>RSSI poll for an RSSI threshold: fast enough to catch a short burst.</summary>
+    public TimeSpan RssiThresholdPoll { get; init; } = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>RSSI poll for the display only (DCD-only mode).</summary>
+    public TimeSpan RssiDisplayPoll { get; init; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>How often PROGRESS is turned on again while the link is healthy. A radio power
+    /// cycle forgets it, and no fault is reported for a cycle short enough to miss the watchdog.</summary>
+    public TimeSpan ProgressRecheck { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>Delay before retrying a failed PROGRESS enable.</summary>
+    public TimeSpan ProbeRetry { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>How often a faulted link's state is checked while the driver's watchdog heals it.</summary>
+    public TimeSpan FaultPoll { get; init; } = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>How long a busy report is believed with no change from the radio.</summary>
+    public TimeSpan BusyBound { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>Consecutive RSSI read failures before the polls stop and the link is probed.</summary>
+    public int FailuresBeforeUnknown { get; init; } = 3;
+}
+
 /// <summary>
 /// A Tait TM8100/TM8200 radio's own carrier sense, opened on its CCDI control port: DCD events
-/// and RSSI from the radio rather than an inference from the receiver's audio. Fails open: a
-/// port that will not open leaves the caller to fall back to audio and says why.
+/// and RSSI from the radio rather than an inference from the receiver's audio. Fails open on
+/// every failure: a port that will not open, a radio whose PROGRESS messages are refused or lost,
+/// a faulted link, an RSSI poll that stops answering, or a control port taken out of command mode
+/// all leave <see cref="RadioBusy"/> null and the station on the audio detector.
 /// </summary>
 internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAsyncDisposable
 {
     private const string ErrorPrefix = "carrier sense: ";
 
-    private readonly TaitCcdiRadio? _radio;
-    private readonly RadioBusySource? _source;
+    private readonly IRadioCarrierDevice? _radio;
+    private readonly IChannelBusySource? _audio;
+    private readonly IBusyReadingSource? _audioReading;
+    private readonly Action<string> _notice;
+    private readonly TimeProvider _time;
+    private readonly RadioCarrierTiming _timing;
+    private readonly double? _rssiBusyAboveDbm;
     private readonly CancellationTokenSource? _stopping;
-    private readonly Task _progress = Task.CompletedTask;
-    private readonly Task _rssi = Task.CompletedTask;
-    private readonly Task _poll = Task.CompletedTask;
-    private volatile bool _progressRefused;
-    private volatile bool _disposed;
-    private double? _rssiDbm;
+    private readonly Task _loop = Task.CompletedTask;
+    private readonly Lock _gate = new();
+    private bool _disposed;
+    private bool _faulted;
+    private bool _progressAttempted;
+    private bool _progressOn;
+    private string? _progressError;
+    private bool _progressNoticeSent;
+    private bool _rssiKnown;
+    private double _rssiDbm;
     private int _rssiFailures;
+    private string? _rssiError;
+    private bool _rssiNoticeSent;
+    private string? _trouble;
+    private DateTimeOffset _lastDcdChange;
 
-    private RadioCarrier(CarrierSenseSettings settings, Action<string> notice)
+    private RadioCarrier(
+        CarrierSenseSettings settings,
+        Action<string> notice,
+        IChannelBusySource? audio,
+        Func<CarrierSenseSettings, IRadioCarrierDevice> open,
+        RadioCarrierTiming timing,
+        TimeProvider time)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(notice);
+        ArgumentNullException.ThrowIfNull(open);
+        ArgumentNullException.ThrowIfNull(timing);
+        ArgumentNullException.ThrowIfNull(time);
+        _notice = notice;
+        _audio = audio;
+        _audioReading = audio as IBusyReadingSource;
+        _timing = timing;
+        _time = time;
         Port = settings.TaitPort ?? string.Empty;
         Baud = settings.TaitBaud;
-        BusyAboveDbm = settings.TaitBusyAboveDbm == 0 ? null : settings.TaitBusyAboveDbm;
-        Description = $"Tait CCDI on {Port} at {Baud} baud, "
-            + (BusyAboveDbm is double above ? $"DCD plus RSSI above {above:0} dBm" : "DCD only");
+        _rssiBusyAboveDbm = settings.TaitBusyAboveDbm == 0 ? null : settings.TaitBusyAboveDbm;
         try
         {
-            _radio = TaitCcdiRadio.Open(Port, Baud);
+            _radio = open(settings);
         }
         catch (Exception e)
         {
             Error = e.Message;
-            notice($"{ErrorPrefix}cannot open {Port}: {e.Message}. Running without radio carrier sense.");
+            Description = $"Tait CCDI on {Port} at {Baud} baud";
+            Notify($"{ErrorPrefix}cannot open {Port}: {e.Message}. Running without radio carrier sense.");
             return;
         }
 
-        _stopping = new CancellationTokenSource();
-        _source = new RadioBusySource(
-            _radio, BusyAboveDbm, TimeSpan.FromMilliseconds(500));
-        CancellationToken token = _stopping.Token;
-        _progress = EnableProgressAsync(_radio, notice, token);
-        _poll = RunPollAsync(_source, token);
-        if (BusyAboveDbm is null)
+        if (!_radio.Capabilities.HasFlag(RadioCapabilities.RssiRead) && _rssiBusyAboveDbm is not null)
         {
-            _rssi = PollRssiAsync(_radio, token);
+            _rssiBusyAboveDbm = null;
+            Notify($"{ErrorPrefix}this radio does not report RSSI; using DCD alone.");
         }
+
+        Description = $"Tait CCDI on {Port} at {Baud} baud, "
+            + (_rssiBusyAboveDbm is double above ? $"DCD plus RSSI above {above:0} dBm" : "DCD only");
+
+        _stopping = new CancellationTokenSource();
+        _lastDcdChange = time.GetUtcNow();
+        _radio.CarrierSenseChanged += OnCarrierSenseChanged;
+        CancellationToken token = _stopping.Token;
+        _loop = Task.Run(() => RunAsync(token));
     }
 
     /// <summary>Opens the radio in <paramref name="settings"/>, or a carrier that reports why it
     /// could not and answers no opinion.</summary>
-    public static RadioCarrier Open(CarrierSenseSettings settings, Action<string> notice) =>
-        new(settings, notice);
+    /// <param name="settings">Which port and threshold to use.</param>
+    /// <param name="notice">Where a warning for the console goes.</param>
+    /// <param name="audio">The station's audio detector, used whenever the radio has no opinion.</param>
+    /// <param name="time">Clock for the timing (test seam).</param>
+    public static RadioCarrier Open(
+        CarrierSenseSettings settings,
+        Action<string> notice,
+        IChannelBusySource? audio = null,
+        TimeProvider? time = null) =>
+        new(settings, notice, audio,
+            s => new TaitRadioCarrierDevice(TaitCcdiRadio.Open(s.TaitPort!, s.TaitBaud, DriverOptions())),
+            RadioCarrierTiming.Default, time ?? TimeProvider.System);
+
+    /// <summary>The Tait driver's health checks: short enough that a radio which stopped answering
+    /// is faulted and a radio which came back is healed within seconds, while normal polling keeps
+    /// the link busy and the watchdog quiet.</summary>
+    internal static TaitCcdiRadioOptions DriverOptions() => new()
+    {
+        KeepAliveInterval = TimeSpan.FromSeconds(3),
+        FaultAfterConsecutivePingFailures = 2,
+    };
+
+    internal static RadioCarrier OpenForTest(
+        CarrierSenseSettings settings,
+        Action<string> notice,
+        IChannelBusySource? audio,
+        Func<CarrierSenseSettings, IRadioCarrierDevice> open,
+        RadioCarrierTiming? timing = null,
+        TimeProvider? time = null) =>
+        new(settings, notice, audio, open, timing ?? RadioCarrierTiming.Default, time ?? TimeProvider.System);
 
     public string Port { get; }
 
     public int Baud { get; }
 
-    public double? BusyAboveDbm { get; }
+    public double? BusyAboveDbm => _rssiBusyAboveDbm;
 
     public string Description { get; }
 
@@ -75,14 +207,104 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
     public bool Opened => _radio is not null;
 
-    public bool? Busy => _disposed ? null : _source?.Busy;
+    /// <summary>The radio's own answer, or null when it has none: no report yet, PROGRESS refused or
+    /// lost, the link faulted or taken out of command mode, an RSSI threshold unknown, or a busy
+    /// held past its bound.</summary>
+    public bool? RadioBusy
+    {
+        get
+        {
+            IRadioCarrierDevice? radio = _radio;
+            if (radio is null || _disposed || radio.Mode != TaitProtocolMode.Command)
+            {
+                return null;
+            }
 
-    public double? LastRssiDbm => _disposed ? null : _source?.LastRssiDbm ?? _rssiDbm;
+            bool? dcd = radio.ChannelBusy;
+            bool rssiKnown;
+            double rssiDbm;
+            DateTimeOffset changed;
+            lock (_gate)
+            {
+                if (_disposed || _faulted || !_progressOn || _progressError is not null || _trouble is not null || _rssiError is not null)
+                {
+                    return null;
+                }
 
-    public BusyReading? BusyReading => _disposed ? null : _source?.BusyReading;
+                rssiKnown = _rssiKnown;
+                rssiDbm = _rssiDbm;
+                changed = _lastDcdChange;
+            }
 
-    public bool LinkDown =>
-        _radio is null || _progressRefused || _radio.ConnectionState == TaitConnectionState.Faulted;
+            if (dcd == true && _time.GetUtcNow() - changed > _timing.BusyBound)
+            {
+                dcd = null;
+            }
+
+            bool? above = _rssiBusyAboveDbm is double threshold && rssiKnown ? rssiDbm > threshold : null;
+            return Combine(dcd, above);
+        }
+    }
+
+    /// <inheritdoc />
+    public bool? Busy => RadioBusy ?? _audio?.Busy;
+
+    /// <inheritdoc />
+    public BusyReading? BusyReading
+    {
+        get
+        {
+            bool? radioBusy = RadioBusy;
+            if (radioBusy is not null)
+            {
+                lock (_gate)
+                {
+                    return _disposed || _rssiBusyAboveDbm is not double above || !_rssiKnown
+                        ? null
+                        : new BusyReading(_rssiDbm, above);
+                }
+            }
+
+            return _audioReading?.BusyReading;
+        }
+    }
+
+    public double? LastRssiDbm
+    {
+        get
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            lock (_gate)
+            {
+                return _rssiKnown ? _rssiDbm : null;
+            }
+        }
+    }
+
+    public bool LinkDown
+    {
+        get
+        {
+            if (Error is not null)
+            {
+                return true;
+            }
+
+            if (_radio is null || _disposed)
+            {
+                return false;
+            }
+
+            lock (_gate)
+            {
+                return _faulted || _progressError is not null || _trouble is not null || _rssiError is not null;
+            }
+        }
+    }
 
     public string? Problem
     {
@@ -93,28 +315,73 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 return $"cannot open {Port}: {error}";
             }
 
-            if (_progressRefused)
+            IRadioCarrierDevice? radio = _radio;
+            if (radio is null || _disposed)
             {
-                return $"{Port}: the radio would not enable carrier-detect reports";
+                return null;
             }
 
-            if (!_disposed && _radio?.ConnectionState == TaitConnectionState.Faulted)
+            bool inCommandMode = radio.Mode == TaitProtocolMode.Command;
+            bool? dcd = radio.ChannelBusy;
+            lock (_gate)
             {
-                return $"{Port}: the radio's control link is faulted";
-            }
+                if (_disposed)
+                {
+                    return null;
+                }
 
-            return null;
+                if (_faulted)
+                {
+                    return $"{Port}: the radio's control link is faulted";
+                }
+
+                if (!inCommandMode)
+                {
+                    return $"{Port}: the control port is not in command mode";
+                }
+
+                if (_progressError is { } progress)
+                {
+                    return $"{Port}: the radio would not enable carrier-detect reports ({progress})";
+                }
+
+                if (!_progressOn)
+                {
+                    return _progressAttempted ? $"{Port}: waiting for carrier-detect reports" : null;
+                }
+
+                if (_rssiError is { } rssi)
+                {
+                    return $"{Port}: RSSI reads failing ({rssi})";
+                }
+
+                if (_trouble is { } trouble)
+                {
+                    return $"{Port}: {trouble}";
+                }
+
+                if (dcd == true && _time.GetUtcNow() - _lastDcdChange > _timing.BusyBound)
+                {
+                    return $"{Port}: the radio has reported busy for over {(int)_timing.BusyBound.TotalSeconds} s; using audio until it changes";
+                }
+
+                return null;
+            }
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
 
-        _disposed = true;
         if (_stopping is not null)
         {
             await _stopping.CancelAsync().ConfigureAwait(false);
@@ -122,6 +389,23 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
         if (_radio is not null)
         {
+            try
+            {
+                await _loop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // The loop is stopping; a fault here must not stop the radio from being closed.
+            }
+
+            try
+            {
+                _radio.CarrierSenseChanged -= OnCarrierSenseChanged;
+            }
+            catch (Exception)
+            {
+            }
+
             try
             {
                 await _radio.DisposeAsync().ConfigureAwait(false);
@@ -135,66 +419,308 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         _stopping?.Dispose();
     }
 
-    private async Task EnableProgressAsync(TaitCcdiRadio radio, Action<string> notice, CancellationToken token)
+    private static bool? Combine(bool? dcd, bool? rssiAboveThreshold) =>
+        (dcd, rssiAboveThreshold) switch
+        {
+            (null, null) => null,
+            (true, _) or (_, true) => true,
+            _ => false,
+        };
+
+    private void OnCarrierSenseChanged(object? sender, CarrierSenseChange change)
     {
+        lock (_gate)
+        {
+            _lastDcdChange = _time.GetUtcNow();
+        }
+    }
+
+    private void Notify(string line)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+        }
+
         try
         {
-            await radio.SetProgressMessagesAsync(true, token).ConfigureAwait(false);
+            _notice(line);
         }
-        catch (OperationCanceledException)
+        catch (Exception)
+        {
+            // A console subscriber's fault must not stop the carrier monitor.
+        }
+    }
+
+    private async Task RunAsync(CancellationToken token)
+    {
+        IRadioCarrierDevice radio = _radio!;
+        TimeSpan pollInterval = _rssiBusyAboveDbm is not null ? _timing.RssiThresholdPoll : _timing.RssiDisplayPoll;
+        DateTimeOffset nextProgress = _time.GetUtcNow();
+        DateTimeOffset nextPoll = nextProgress;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                // While the driver holds the link Faulted, do no I/O at all: its watchdog heals a
+                // radio that answers again only after the line has been quiet for its keep-alive
+                // interval, and an RSSI poll or ping here would reset that timer and keep it faulted.
+                bool faulted = SyncFaultState(radio, out bool healed);
+                if (faulted)
+                {
+                    await DelayAsync(_timing.FaultPoll, token).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (healed)
+                {
+                    nextProgress = _time.GetUtcNow();
+                }
+
+                DateTimeOffset now = _time.GetUtcNow();
+                bool ready;
+                lock (_gate)
+                {
+                    ready = _progressOn && _progressError is null && _trouble is null;
+                }
+
+                if (!ready)
+                {
+                    if (now < nextProgress)
+                    {
+                        await DelayAsync(nextProgress - now, token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    bool recovered;
+                    try
+                    {
+                        await radio.SetProgressMessagesAsync(true, token).ConfigureAwait(false);
+                        lock (_gate)
+                        {
+                            recovered = _progressNoticeSent;
+                            _progressAttempted = true;
+                            _progressOn = true;
+                            _progressError = null;
+                            _trouble = null;
+                            _rssiFailures = 0;
+                            _rssiError = null;
+                            _rssiNoticeSent = false;
+                            _progressNoticeSent = false;
+                            _lastDcdChange = _time.GetUtcNow();
+                        }
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        bool first;
+                        lock (_gate)
+                        {
+                            _progressAttempted = true;
+                            _progressOn = false;
+                            _progressError = e.Message;
+                            first = !_progressNoticeSent;
+                            _progressNoticeSent = true;
+                        }
+
+                        if (first)
+                        {
+                            Notify($"{ErrorPrefix}the radio would not enable PROGRESS messages ({e.Message}); no DCD.");
+                        }
+
+                        nextProgress = _time.GetUtcNow() + _timing.ProbeRetry;
+                        await DelayAsync(_timing.ProbeRetry, token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (recovered)
+                    {
+                        Notify($"{ErrorPrefix}{Port}: the radio is answering again, PROGRESS messages on");
+                    }
+
+                    nextProgress = _time.GetUtcNow() + _timing.ProgressRecheck;
+                    nextPoll = _time.GetUtcNow();
+                    continue;
+                }
+
+                if (now >= nextProgress)
+                {
+                    try
+                    {
+                        await radio.SetProgressMessagesAsync(true, token).ConfigureAwait(false);
+                        lock (_gate)
+                        {
+                            _progressError = null;
+                            _progressNoticeSent = false;
+                        }
+
+                        nextProgress = _time.GetUtcNow() + _timing.ProgressRecheck;
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        bool first;
+                        lock (_gate)
+                        {
+                            _progressOn = false;
+                            _progressError = e.Message;
+                            _trouble = "the radio stopped answering";
+                            _rssiKnown = false;
+                            _rssiError = null;
+                            first = !_progressNoticeSent;
+                            _progressNoticeSent = true;
+                        }
+
+                        if (first)
+                        {
+                            Notify($"{ErrorPrefix}the radio stopped answering ({e.Message}); using audio until it answers.");
+                        }
+
+                        nextProgress = _time.GetUtcNow() + _timing.ProbeRetry;
+                        await DelayAsync(_timing.ProbeRetry, token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    now = _time.GetUtcNow();
+                }
+
+                if (now >= nextPoll)
+                {
+                    bool recheckProgress = await PollRssiAsync(radio, token).ConfigureAwait(false);
+                    nextPoll = _time.GetUtcNow() + pollInterval;
+                    if (recheckProgress)
+                    {
+                        nextProgress = _time.GetUtcNow();
+                    }
+
+                    now = _time.GetUtcNow();
+                }
+
+                TimeSpan wait = nextPoll - now;
+                if (nextProgress - now < wait)
+                {
+                    wait = nextProgress - now;
+                }
+
+                if (wait < TimeSpan.FromMilliseconds(1))
+                {
+                    wait = TimeSpan.FromMilliseconds(1);
+                }
+
+                await DelayAsync(wait, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (Exception e)
         {
-            _progressRefused = true;
-            notice($"{ErrorPrefix}the radio would not enable PROGRESS messages ({e.Message}); no DCD.");
+            lock (_gate)
+            {
+                _progressOn = false;
+                _trouble = "the radio carrier monitor stopped: " + e.Message;
+            }
         }
     }
 
-    private async Task RunPollAsync(RadioBusySource source, CancellationToken token)
+    private bool SyncFaultState(IRadioCarrierDevice radio, out bool recovered)
+    {
+        bool stateFaulted = radio.ConnectionState == TaitConnectionState.Faulted;
+        recovered = false;
+        lock (_gate)
+        {
+            if (stateFaulted && !_faulted)
+            {
+                _faulted = true;
+                _progressOn = false;
+                _progressError = null;
+                _trouble = null;
+                _rssiKnown = false;
+                _rssiError = null;
+                _rssiFailures = 0;
+                _rssiNoticeSent = false;
+            }
+            else if (!stateFaulted && _faulted)
+            {
+                _faulted = false;
+                _progressOn = false;
+                _progressError = null;
+                _trouble = null;
+                _rssiKnown = false;
+                _rssiError = null;
+                _rssiFailures = 0;
+                _rssiNoticeSent = false;
+                recovered = true;
+            }
+
+            return _faulted;
+        }
+    }
+
+    private async Task<bool> PollRssiAsync(IRadioCarrierDevice radio, CancellationToken token)
     {
         try
         {
-            await source.StartAsync(token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception)
-        {
-            // RadioBusySource fails open; the audio fallback still stands.
-        }
-    }
-
-    private async Task PollRssiAsync(TaitCcdiRadio radio, CancellationToken token)
-    {
-        while (!token.IsCancellationRequested)
-        {
-            try
+            float dbm = await radio.ReadRssiDbmAsync(token).ConfigureAwait(false);
+            lock (_gate)
             {
-                _rssiDbm = await radio.ReadRssiDbmAsync(token).ConfigureAwait(false);
+                bool recheck = _rssiFailures > 0 || _rssiError is not null;
+                _rssiDbm = dbm;
+                _rssiKnown = true;
                 _rssiFailures = 0;
+                _rssiError = null;
+                _rssiNoticeSent = false;
+                return recheck;
             }
-            catch (OperationCanceledException)
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            bool giveUp;
+            bool first;
+            lock (_gate)
             {
-                return;
-            }
-            catch (Exception)
-            {
-                if (++_rssiFailures >= 3)
+                _rssiFailures++;
+                _rssiKnown = false;
+                _rssiError = e.Message;
+                first = !_rssiNoticeSent;
+                giveUp = _rssiFailures >= _timing.FailuresBeforeUnknown;
+                if (giveUp)
                 {
-                    _rssiDbm = null;
+                    _rssiNoticeSent = true;
+                    _trouble = $"RSSI reads failing ({e.Message}); using audio until the radio answers";
                 }
             }
 
-            try
+            if (giveUp && first)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
+                Notify($"{ErrorPrefix}RSSI reads failing ({e.Message}); using audio until the radio answers.");
             }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+
+            return false;
         }
+    }
+
+    private async Task DelayAsync(TimeSpan delay, CancellationToken token)
+    {
+        if (delay <= TimeSpan.Zero)
+        {
+            await Task.Yield();
+            return;
+        }
+
+        await Task.Delay(delay, _time, token).ConfigureAwait(false);
     }
 }

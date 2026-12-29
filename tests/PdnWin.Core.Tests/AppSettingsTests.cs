@@ -103,6 +103,33 @@ public class AppSettingsTests
     }
 
     [Fact]
+    public void Tait_port_baud_and_threshold_from_a_file_are_normalized()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, """
+            { "MyCall": "M0LTE", "CarrierSense": { "Kind": "TaitCcdi", "TaitPort": " /dev/ttyUSB1 ",
+              "TaitBaud": 50, "TaitBusyAboveDbm": 5 } }
+            """);
+        try
+        {
+            AppSettings loaded = new SettingsStore(path).Load();
+
+            loaded.CarrierSense.Kind.Should().Be(CarrierSenseKind.TaitCcdi);
+            loaded.CarrierSense.TaitPort.Should().Be("/dev/ttyUSB1");
+            loaded.CarrierSense.TaitBaud.Should().Be(1200, "the Tait's slowest command rate is 1200");
+            loaded.CarrierSense.TaitBusyAboveDbm.Should().Be(0, "a positive threshold means DCD only");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        new CarrierSenseSettings { TaitBaud = 0 }.TaitBaud.Should().Be(28800);
+        new CarrierSenseSettings { TaitBaud = 400000 }.TaitBaud.Should().Be(115200);
+        new CarrierSenseSettings { TaitPort = "  " }.TaitPort.Should().BeNull();
+    }
+
+    [Fact]
     public void Rx_monitor_volume_defaults_to_minus_12_db_and_never_goes_above_zero()
     {
         new AppSettings().Ui.RxMonitorDb.Should().Be(-12);
