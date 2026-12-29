@@ -99,7 +99,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _serialPort = settings.Interface.SerialPort;
         _serialDtr = settings.Interface.SerialDtr;
         _serialRts = settings.Interface.SerialRts;
-        _mode = settings.Modem.Mode;
+        _mode = FmModes.IsOffered(settings.Modem.Mode) ? settings.Modem.Mode : FmModes.Default;
         ChannelAccess a = settings.Modem.ChannelAccess;
         _txDelayMs = a.TxDelayMs;
         _txTailMs = a.TxTailMs;

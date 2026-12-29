@@ -143,8 +143,9 @@ with the version it shipped in; when something is decided, write it here.
 - **SSB (Flex and NinoTNC).** HF operation on both: the HF modes (afsk300 family, bpsk300 and
   bpsk1200, qpsk600 and qpsk2400, and later the OFDM and MIL-STD modes), a dial frequency with
   USB/LSB and RF-scaled rulers on the spectrum and waterfall (as the station page does), the
-  two-tone TX test for ALC, and HF-appropriate defaults (TXDELAY, persistence, PACLEN). The
-  `FmModes` list becomes a per-station mode set.
+  two-tone TX test for ALC, and HF-appropriate defaults (TXDELAY, persistence, PACLEN). The mode
+  list is already read from pdn-soundmodem's catalogue, filtered to FM; SSB makes that filter the
+  station's radio path.
 - **Other CM108 interfaces** (Digirig, DRA boards, homebrew): discovery and PTT should already
   work; confirm on real units and note any that need a different GPIO.
 - **Unplugging on Windows under a running station**: the Linux side was exercised both ways and

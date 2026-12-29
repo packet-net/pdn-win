@@ -6,6 +6,7 @@ using PdnWin.App.Controls;
 using PdnWin.App.Views;
 using PdnWin.Core;
 using PdnWin.Core.Settings;
+using PdnWin.Core.Stations.SoundModem;
 using PdnWin.Core.Updates;
 using PdnWin.Hosting;
 using PdnWin.ViewModels;
@@ -43,6 +44,39 @@ public sealed class WindowTests(Ui ui) : IDisposable
             window.GetVisualDescendants().OfType<WaterfallView>().Should().ContainSingle();
             window.GetVisualDescendants().OfType<LogList>().Should().NotBeEmpty("the monitor and the console transcript");
             window.GetVisualDescendants().OfType<TextBox>().Should().Contain(t => t.Name == "Line", "the input line");
+        }
+        finally
+        {
+            await model.DisposeAsync();
+            window.Close();
+        }
+    });
+
+    [Fact]
+    public Task The_mode_picker_follows_the_soundmodem_catalogue_and_runs_ofdm_fm() => ui.Run(async () =>
+    {
+        var stored = new AppSettings { MyCall = "M0LTE" };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null) { Simulate = true };
+        var window = new MainWindow(model);
+        window.Show();
+        Ui.Settle();
+
+        try
+        {
+            model.Modes.Select(m => m.Mode).Should().Contain(FmModes.OfdmFm, "OFDM-FM is an FM mode the library knows");
+            bool OffersOfdmFm(ComboBox box) => box.ItemsSource is IEnumerable<ModeChoice> choices && choices.Any(m => m.Mode == FmModes.OfdmFm);
+            window.GetVisualDescendants().OfType<ComboBox>().Any(OffersOfdmFm).Should().BeTrue("the picker lists what the mode list offers");
+
+            model.SelectedMode = model.Modes.Single(m => m.Mode == FmModes.OfdmFm);
+            model.Settings.Modem.Mode.Should().Be(FmModes.OfdmFm);
+
+            await model.StartAsync();
+            model.Status.Should().Be(StationStatus.Live);
+            model.StatusText.Should().Contain(FmModes.OfdmFm);
+
+            await model.ApplySettingsAsync(model.Settings with { Modem = model.Settings.Modem with { Mode = "afsk1200" } });
+            model.Status.Should().Be(StationStatus.Live, "a mode change is taken on the running station");
+            model.SelectedMode!.Mode.Should().Be("afsk1200");
         }
         finally
         {

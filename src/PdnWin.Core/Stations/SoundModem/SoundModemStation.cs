@@ -3,22 +3,27 @@ using System.Threading.Channels;
 using M0LTE.Dsp;
 using M0LTE.Radio.Audio;
 using Packet.Ax25.Transport;
+using Packet.ModemHost;
 using Packet.SoundModem.Audio;
 using Packet.SoundModem.CarrierSense;
 using Packet.SoundModem.Channel;
 using Packet.SoundModem.Dsp;
 using Packet.SoundModem.Modems;
+using Packet.SoundModem.Modems.OfdmFmStation;
 
 namespace PdnWin.Core.Stations.SoundModem;
 
 /// <summary>What a <see cref="SoundModemStation"/> runs.</summary>
 public sealed record SoundModemStationOptions
 {
-    /// <summary>The modem mode, one of <see cref="ModemCatalog.KnownModes"/>.</summary>
+    /// <summary>The modem mode, one of <see cref="FmModes.Names"/> or a catalogue mode.</summary>
     public required string Mode { get; init; }
 
     /// <summary>The modem's audio centre, for the modes that take one; null for the default.</summary>
     public double? CentreFrequencyHz { get; init; }
+
+    /// <summary>The station's callsign, for modes that identify themselves on air (OFDM-FM).</summary>
+    public string? Callsign { get; init; }
 
     /// <summary>Channel access parameters.</summary>
     public ChannelAccess ChannelAccess { get; init; } = new();
@@ -26,7 +31,7 @@ public sealed record SoundModemStationOptions
     /// <summary>Waterfall lines per second. Must divide both DSP rates (12 and 48 kHz).</summary>
     public int WaterfallLinesPerSecond { get; init; } = 30;
 
-    /// <summary>The modes to offer; null offers the whole catalogue.</summary>
+    /// <summary>The modes to offer; null offers the whole FM list.</summary>
     public IReadOnlyList<string>? Modes { get; init; }
 
     /// <summary>The longest a transmit test may run.</summary>
@@ -69,6 +74,8 @@ public sealed class SoundModemStation :
     private readonly int _waterfallLinesPerSecond;
     private readonly double _maxTxTestSeconds;
     private readonly IReadOnlyList<string> _modes;
+    private readonly string? _callsign;
+    private readonly ReaderWriterLockSlim _pipelineUse = new(LockRecursionPolicy.NoRecursion);
 
     // Carrier sense from the shape of the receiver's audio, fed at the card's rate. See Build.
     private readonly FmShapeBusyDetector? _carrierSense;
@@ -89,7 +96,8 @@ public sealed class SoundModemStation :
         _centre = options.CentreFrequencyHz;
         _waterfallLinesPerSecond = options.WaterfallLinesPerSecond;
         _maxTxTestSeconds = options.MaxTxTestSeconds;
-        _modes = options.Modes ?? ModemCatalog.KnownModes;
+        _modes = options.Modes ?? FmModes.Names;
+        _callsign = options.Callsign;
         _meter = new InputLevelMeter(_time);
         _transport = new StationTransport(this);
         int cardRate = card.Input.SampleRate;
@@ -152,7 +160,7 @@ public sealed class SoundModemStation :
     public async Task SetModeAsync(string mode, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(mode);
-        if (!ModemCatalog.IsKnown(mode))
+        if (!IsSupportedMode(mode))
         {
             throw new ArgumentException($"unknown mode '{mode}'", nameof(mode));
         }
@@ -169,6 +177,10 @@ public sealed class SoundModemStation :
             _pipeline = Build(mode);
         }
 
+        // Let a block the receive thread is still running through the old pipeline finish before
+        // its transmitter, host and port are torn down.
+        _pipelineUse.EnterWriteLock();
+        _pipelineUse.ExitWriteLock();
         await old.StopAsync().ConfigureAwait(false);
         Notice?.Invoke(new StationNotice(NoticeLevel.Info, $"mode {mode}, {DspRate} Hz DSP"));
     }
@@ -184,6 +196,8 @@ public sealed class SoundModemStation :
             _pipeline = Build(old.Mode);
         }
 
+        _pipelineUse.EnterWriteLock();
+        _pipelineUse.ExitWriteLock();
         await old.StopAsync().ConfigureAwait(false);
     }
 
@@ -272,18 +286,44 @@ public sealed class SoundModemStation :
         _disposed = true;
         await _stopping.CancelAsync().ConfigureAwait(false);
         _inbound.Writer.TryComplete();
-        await _pipeline.StopAsync().ConfigureAwait(false);
 
-        // Closing the card ends a Read the pump may be blocked in.
+        // Stop the transmitter (which unkeys) while the channel and card are still alive, then
+        // close the card and join the receive thread before disposing a pipeline the receive
+        // thread could still be feeding.
+        Pipeline pipeline = _pipeline;
+        await pipeline.StopTransmitterAsync().ConfigureAwait(false);
         _card.Dispose();
         _rxPump.Join(TimeSpan.FromSeconds(2));
+        _pipelineUse.EnterWriteLock();
+        try
+        {
+            pipeline.DisposeResources();
+        }
+        finally
+        {
+            _pipelineUse.ExitWriteLock();
+        }
+
         _stopping.Dispose();
+        _pipelineUse.Dispose();
     }
+
+    private const int OfdmFmDspRate = 48000;
+
+    private static bool IsSupportedMode(string mode) =>
+        string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal) || ModemCatalog.IsKnown(mode);
 
     private Pipeline Build(string mode)
     {
         string name = mode.ToLowerInvariant();
-        int dspRate = ModemCatalog.DspRateFor(name);
+        bool ofdmFm = string.Equals(name, FmModes.OfdmFm, StringComparison.Ordinal);
+        if (!ofdmFm && !ModemCatalog.IsKnown(name))
+        {
+            throw new ArgumentException($"unknown mode '{mode}'", nameof(mode));
+        }
+
+        // OFDM-FM is a station of its own, not an IModem: the modem fixes 48 kHz for it.
+        int dspRate = ofdmFm ? OfdmFmDspRate : ModemCatalog.DspRateFor(name);
         int cardRate = _card.Input.SampleRate;
         if (cardRate % dspRate != 0 || _card.Output.SampleRate != cardRate)
         {
@@ -301,35 +341,69 @@ public sealed class SoundModemStation :
         // opinion (warming up, a dead or an additive path) the energy detector still answers.
         var channel = new SoundModemChannel(dspRate, _time, channelBusySource: _carrierSense, audioFallback: _carrierSense is null);
         Apply(channel.Csma, _access);
-        double? centre = ModemCatalog.AcceptsCentreFrequency(name) ? _centre : null;
-        channel.AddModem(0, sink => ModemCatalog.Create(name, dspRate, sink, new ModemOptions(CentreFrequencyHz: centre)));
 
-        channel.FrameReceived += (_, frame) =>
-            _inbound.Writer.TryWrite(new Ax25InboundFrame(frame, 0, _time.GetUtcNow()));
-        channel.FrameReceivedWithQuality += (_, frame, quality) =>
-            FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Received, frame, Describe(quality)));
-        channel.FrameTransmittedWithReport += (_, frame, report) =>
-            FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame, Hold: Held(report)));
-        channel.TransmittingChanged += keyed => TransmittingChanged?.Invoke(keyed);
-        channel.PttFailed += ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
-        channel.TransmitRejected += (_, _, ex) =>
-            Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
-
-        // Cards commonly refuse 12 kHz, and WASAPI converts badly if asked to, so the card runs
-        // at its own rate and the modem's audio is upsampled on the way out. The upsampler is
-        // never disposed: it would dispose the card's output, which outlives any one mode.
-        IAudioOutput output = cardRate == dspRate ? _card.Output : new UpsamplingAudioOutput(_card.Output, dspRate);
+        OfdmFmStationHost? ofdmHost = null;
+        OfdmFmFramePort? ofdmPort = null;
         var stop = new CancellationTokenSource();
-        Task transmitter = RunTransmitterAsync(channel, output, stop.Token);
+        try
+        {
+            if (ofdmFm)
+            {
+                ofdmHost = new OfdmFmStationHost(channel, new Random(), new OfdmFmStationHostOptions
+                {
+                    TimeProvider = _time,
+                    MorseIdentificationInterval = TimeSpan.Zero,
+                });
+                ofdmHost.Notice += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
+                if (_callsign is { Length: > 0 } callsign)
+                {
+                    IdentityResult identity = ofdmHost.SetIdentity(callsign);
+                    if (identity != IdentityResult.Accepted)
+                    {
+                        throw new InvalidOperationException($"the OFDM-FM station refused the callsign \"{callsign}\"");
+                    }
+                }
 
-        long lineBase = _pipeline?.Waterfall.NextLineIndex ?? 0;
-        WaterfallSource? waterfall = null;
-        waterfall = new WaterfallSource(dspRate, (index, line) =>
-            SpectrumLine?.Invoke(new SpectrumLine(lineBase + index, line, waterfall!.BinWidthHz, _waterfallLinesPerSecond)),
-            _waterfallLinesPerSecond);
+                ofdmPort = OfdmFmFramePort.Attach(channel, 0, ofdmHost);
+            }
+            else
+            {
+                double? centre = ModemCatalog.AcceptsCentreFrequency(name) ? _centre : null;
+                channel.AddModem(0, sink => ModemCatalog.Create(name, dspRate, sink, new ModemOptions(CentreFrequencyHz: centre)));
+            }
 
-        int factor = cardRate / dspRate;
-        return new Pipeline(name, channel, waterfall, factor > 1 ? new Decimator(cardRate, factor) : null, stop, transmitter);
+            channel.FrameReceived += (_, frame) =>
+                _inbound.Writer.TryWrite(new Ax25InboundFrame(frame, 0, _time.GetUtcNow()));
+            channel.FrameReceivedWithQuality += (_, frame, quality) =>
+                FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Received, frame, Describe(quality)));
+            channel.FrameTransmittedWithReport += (_, frame, report) =>
+                FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame, Hold: Held(report)));
+            channel.TransmittingChanged += keyed => TransmittingChanged?.Invoke(keyed);
+            channel.PttFailed += ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
+            channel.TransmitRejected += (_, _, ex) =>
+                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+
+            long lineBase = _pipeline?.Waterfall.NextLineIndex ?? 0;
+            WaterfallSource? waterfall = null;
+            waterfall = new WaterfallSource(dspRate, (index, line) =>
+                SpectrumLine?.Invoke(new SpectrumLine(lineBase + index, line, waterfall!.BinWidthHz, _waterfallLinesPerSecond)),
+                _waterfallLinesPerSecond);
+
+            // Cards commonly refuse 12 kHz, and WASAPI converts badly if asked to, so the card runs
+            // at its own rate and the modem's audio is upsampled on the way out. The upsampler is
+            // never disposed: it would dispose the card's output, which outlives any one mode.
+            IAudioOutput output = cardRate == dspRate ? _card.Output : new UpsamplingAudioOutput(_card.Output, dspRate);
+            Task transmitter = RunTransmitterAsync(channel, output, stop.Token);
+            int factor = cardRate / dspRate;
+            return new Pipeline(name, channel, waterfall, factor > 1 ? new Decimator(cardRate, factor) : null, stop, transmitter, ofdmHost, ofdmPort);
+        }
+        catch
+        {
+            ofdmPort?.Dispose();
+            ofdmHost?.Dispose();
+            stop.Dispose();
+            throw;
+        }
     }
 
     private async Task RunTransmitterAsync(SoundModemChannel channel, IAudioOutput output, CancellationToken stop)
@@ -401,23 +475,31 @@ public sealed class SoundModemStation :
                 _meter.AddCardSamples(raw);
                 _carrierSense?.Process(raw);
 
-                Pipeline pipeline = _pipeline;
-                ReadOnlySpan<float> audio = raw;
-                if (pipeline.Decimator is { } decimator)
+                _pipelineUse.EnterReadLock();
+                try
                 {
-                    int needed = decimator.MaxOutput(got);
-                    if (dsp.Length < needed)
+                    Pipeline pipeline = _pipeline;
+                    ReadOnlySpan<float> audio = raw;
+                    if (pipeline.Decimator is { } decimator)
                     {
-                        dsp = new float[needed];
+                        int needed = decimator.MaxOutput(got);
+                        if (dsp.Length < needed)
+                        {
+                            dsp = new float[needed];
+                        }
+
+                        int produced = decimator.Process(raw, dsp);
+                        audio = dsp.AsSpan(0, produced);
                     }
 
-                    int produced = decimator.Process(raw, dsp);
-                    audio = dsp.AsSpan(0, produced);
+                    _meter.Add(audio);
+                    pipeline.Waterfall.Process(audio);
+                    pipeline.Channel.ProcessReceive(audio);
                 }
-
-                _meter.Add(audio);
-                pipeline.Waterfall.Process(audio);
-                pipeline.Channel.ProcessReceive(audio);
+                finally
+                {
+                    _pipelineUse.ExitReadLock();
+                }
 
                 if (_meter.TryTake(out InputLevel level))
                 {
@@ -435,10 +517,41 @@ public sealed class SoundModemStation :
         }
     }
 
-    private Task Enqueue(ReadOnlyMemory<byte> ax25)
+    private Task SendFrameAsync(ReadOnlyMemory<byte> ax25)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return _pipeline.Channel.EnqueueTransmit(0, ax25.ToArray());
+        byte[] frame = ax25.ToArray();
+        Task sent;
+        bool ofdm;
+        _pipelineUse.EnterReadLock();
+        try
+        {
+            ofdm = _pipeline.OfdmPort is not null;
+            sent = _pipeline.SendAsync(frame);
+        }
+        finally
+        {
+            _pipelineUse.ExitReadLock();
+        }
+
+        return ofdm ? TrackOfdmFmSendAsync(sent, frame) : sent;
+    }
+
+    private async Task TrackOfdmFmSendAsync(Task sent, byte[] frame)
+    {
+        try
+        {
+            await sent.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
+            throw;
+        }
+
+        // OFDM-FM's frame port is not a modem on the channel, so the channel's transmitted-frame
+        // report never fires for it; give the monitor the frame here instead.
+        FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame));
     }
 
     private sealed record Pipeline(
@@ -447,13 +560,30 @@ public sealed class SoundModemStation :
         WaterfallSource Waterfall,
         Decimator? Decimator,
         CancellationTokenSource Stop,
-        Task Transmitter)
+        Task Transmitter,
+        OfdmFmStationHost? OfdmHost,
+        OfdmFmFramePort? OfdmPort)
     {
-        public async Task StopAsync()
+        public Task SendAsync(byte[] ax25) =>
+            OfdmPort is { } port ? port.Transmit(ax25) : Channel.EnqueueTransmit(0, ax25);
+
+        public async Task StopTransmitterAsync()
         {
             await Stop.CancelAsync().ConfigureAwait(false);
             await Transmitter.ConfigureAwait(false);
+        }
+
+        public void DisposeResources()
+        {
+            OfdmPort?.Dispose();
+            OfdmHost?.Dispose();
             Stop.Dispose();
+        }
+
+        public async Task StopAsync()
+        {
+            await StopTransmitterAsync().ConfigureAwait(false);
+            DisposeResources();
         }
     }
 
@@ -469,7 +599,7 @@ public sealed class SoundModemStation :
         {
             // Queue and return: the CSMA and PTT machinery takes it from here, and failures are
             // reported on the Notice event and on the completion-aware path.
-            _ = station.Enqueue(ax25).ContinueWith(
+            _ = station.SendFrameAsync(ax25).ContinueWith(
                 static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             return Task.CompletedTask;
         }
@@ -478,7 +608,7 @@ public sealed class SoundModemStation :
             ReadOnlyMemory<byte> ax25, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
         {
             DateTimeOffset queued = station._time.GetUtcNow();
-            Task sent = station.Enqueue(ax25);
+            Task sent = station.SendFrameAsync(ax25);
             if (timeout is { } limit)
             {
                 await sent.WaitAsync(limit, station._time, cancellationToken).ConfigureAwait(false);

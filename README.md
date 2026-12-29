@@ -17,7 +17,10 @@ Raspberry Pi OS it is also in the [packet-net apt repository](https://packet-net
 ## What it does
 
 - **Station**: an AIOC, CM108 dongle or similar USB interface, found automatically with its PTT
-  (HID GPIO or serial). FM modes for now: 1200 AFSK (plain, multi, IL2P, FX.25) and 3600 QPSK.
+  (HID GPIO or serial). FM modes for now: every mode pdn-soundmodem's catalogue marks for an FM
+  radio (the 1200 AFSK family, 3600 QPSK, the FSK and C4FSK modes for a radio's data socket), plus
+  the adaptive OFDM-FM station. The list is read from the library, so a pdn-soundmodem update
+  brings any new FM mode with it.
 - **Sessions**: several connections at once, one tab each, with a console tab for commands
   (`C GB7RDG` connects, `U DEST text` sends unproto). Incoming connections open their own tab and
   get a welcome text.

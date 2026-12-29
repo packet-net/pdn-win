@@ -173,6 +173,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         MyCall = Settings.MyCall;
         Modes = FmModes.All.Select(m => new ModeChoice(m.Mode, m.Description)).ToList();
         _selectedMode = Modes.FirstOrDefault(m => m.Mode == Settings.Modem.Mode) ?? Modes[0];
+        if (!string.Equals(_selectedMode.Mode, Settings.Modem.Mode, StringComparison.Ordinal))
+        {
+            // A mode an older version saved that the pinned library no longer offers: start on
+            // what the picker shows rather than fail when the station opens.
+            Save(Settings with { Modem = Settings.Modem with { Mode = _selectedMode.Mode } });
+        }
+
         UpdatePassband(_selectedMode.Mode);
 
         Sessions = new SessionsViewModel(() => _sessions, RememberCall);
@@ -428,6 +435,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             Mode = Settings.Modem.Mode,
             CentreFrequencyHz = Settings.Modem.CentreFrequencyHz,
+            Callsign = Settings.MyCall,
             ChannelAccess = Settings.Modem.ChannelAccess,
             Modes = FmModes.Names,
         });
@@ -661,6 +669,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void UpdatePassband(string mode)
     {
+        if (string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal))
+        {
+            ModeCentreHz = 0;
+            Passband = new Passband(0, 8000, $"0 {mode}", []);
+            return;
+        }
+
         double centre = ModemCatalog.DefaultCentreFrequencyFor(mode) ?? 1700;
         ModeCentreHz = centre;
         Passband = mode.StartsWith("afsk1200", StringComparison.Ordinal)
