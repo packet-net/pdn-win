@@ -3,6 +3,9 @@
     <!-- packet.net: the AX.25 stack. AGPL-3.0-or-later. -->
     <PackageVersion Include="Packet.Core" Version="0.59.0" />
     <PackageVersion Include="Packet.Ax25" Version="0.59.0" />
+    <!-- The OFDM-FM frame port, AX.25 transport with link advice, and adaptive link tuning. AGPL-3.0-or-later. -->
+    <PackageVersion Include="Packet.Ax25.ModemHost" Version="0.59.0" />
+    <PackageVersion Include="Packet.Ax25.OfdmFm" Version="0.59.0" />
 
     <!-- pdn-soundmodem: the modem library (AGPL-3.0-or-later, its GPL parts kept GPL) and its Windows and Linux radio
          interface libraries (AGPL-3.0-or-later), released together on one version. -->

@@ -63,4 +63,20 @@ public class AppSettingsTests
             File.Delete(path);
         }
     }
+
+    [Fact]
+    public void The_ofdm_fm_bandwidth_cap_defaults_narrowband_safe_and_never_goes_below_the_modem_minimum()
+    {
+        new AppSettings().Modem.OfdmFmBandwidthKhz.Should().Be(11);
+        (new AppSettings().Modem with { OfdmFmBandwidthKhz = 16 }).OfdmFmBandwidthKhz.Should().Be(16);
+        (new AppSettings().Modem with { OfdmFmBandwidthKhz = 0 }).OfdmFmBandwidthKhz.Should().Be(0, "0 leaves it uncapped");
+        (new AppSettings().Modem with { OfdmFmBandwidthKhz = 5 }).OfdmFmBandwidthKhz.Should().Be(9);
+    }
+
+    [Fact]
+    public void Changing_the_ofdm_fm_bandwidth_cap_restarts_the_station()
+    {
+        OnAir.NeedsRestartFor(OnAir with { Modem = OnAir.Modem with { OfdmFmBandwidthKhz = 16 } }).Should().BeTrue();
+        OnAir.NeedsRestartFor(OnAir with { Modem = OnAir.Modem with { OfdmFmBandwidthKhz = 0 } }).Should().BeTrue();
+    }
 }

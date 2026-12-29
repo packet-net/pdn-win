@@ -56,7 +56,8 @@ public sealed record AppSettings
         ArgumentNullException.ThrowIfNull(next);
         return !string.Equals(MyCall, next.MyCall, StringComparison.OrdinalIgnoreCase)
             || Opened(Interface) != Opened(next.Interface)
-            || Modem.CentreFrequencyHz != next.Modem.CentreFrequencyHz;
+            || Modem.CentreFrequencyHz != next.Modem.CentreFrequencyHz
+            || Modem.OfdmFmBandwidthKhz != next.Modem.OfdmFmBandwidthKhz;
 
         static InterfaceSettings Opened(InterfaceSettings i) => i with { Name = null, CaptureLevelDb = null, RenderLevelDb = null };
     }
@@ -113,6 +114,14 @@ public sealed record ModemSettings
 
     /// <summary>The audio centre for modes that take one; null for the mode's default.</summary>
     public double? CentreFrequencyHz { get; init; }
+
+    /// <summary>OFDM-FM's occupied bandwidth cap in kHz: 11 suits a 12.5 kHz channel, 16 a 25 kHz
+    /// one; 0 leaves it uncapped. Only OFDM-FM uses it.</summary>
+    public int OfdmFmBandwidthKhz
+    {
+        get;
+        init => field = value <= 0 ? 0 : Math.Max(value, 9);
+    } = 11;
 
     /// <summary>
     /// TXDELAY and TXTAIL, which are the radio's: handhelds want a longer TXDELAY than the 300 ms

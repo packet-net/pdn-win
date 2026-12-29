@@ -167,6 +167,72 @@ public sealed class WindowTests(Ui ui) : IDisposable
     });
 
     [Fact]
+    public Task The_settings_show_only_the_controls_that_apply_to_ofdm_fm() => ui.Run(() =>
+    {
+        var model = new SettingsViewModel(new AppSettings(), null);
+        var window = new SettingsWindow(model);
+        window.Show();
+        Ui.Settle();
+
+        try
+        {
+            model.IsOfdmFm.Should().BeFalse();
+            model.ChannelAccessApplies.Should().BeTrue();
+            Control ofdmCap = window.GetVisualDescendants().OfType<Control>()
+                .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "OFDM-FM occupied bandwidth");
+            ofdmCap.IsEffectivelyVisible.Should().BeFalse();
+
+            model.Mode = FmModes.OfdmFm;
+            Ui.Settle();
+            model.IsOfdmFm.Should().BeTrue();
+            model.ChannelAccessApplies.Should().BeFalse("OFDM-FM owns its channel access");
+            ofdmCap.IsEffectivelyVisible.Should().BeTrue();
+
+            model.OfdmFmBandwidthKhz = 5;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(9);
+            model.OfdmFmBandwidthKhz = 0;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(0);
+            model.OfdmFmBandwidthKhz = 16;
+            model.Build().Modem.OfdmFmBandwidthKhz.Should().Be(16);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_band_and_span_follow_the_mode_including_ofdm_fm_and_baseband_modes() => ui.Run(async () =>
+    {
+        var stored = new AppSettings
+        {
+            MyCall = "M0LTE",
+            Modem = new ModemSettings { Mode = FmModes.OfdmFm, OfdmFmBandwidthKhz = 16 },
+        };
+        var model = new MainViewModel(Store(stored), new AvaloniaUiThread(), hardware: null);
+
+        try
+        {
+            model.Passband!.LowHz.Should().Be(0);
+            model.Passband.HighHz.Should().Be(16000);
+            model.SpanHz.Should().Be(16000);
+
+            model.SelectedMode = model.Modes.Single(m => m.Mode == "fsk9600");
+            Ui.Settle();
+            model.Passband!.LowHz.Should().BeLessThan(500);
+            model.Passband.HighHz.Should().BeGreaterThan(3000);
+            model.SpanHz.Should().BeGreaterThan(3000, "the waterfall widens to show the baseband mode");
+            model.ModeCentreHz.Should().BeApproximately((model.Passband.LowHz + model.Passband.HighHz) / 2, 0.1);
+        }
+        finally
+        {
+            await model.DisposeAsync();
+        }
+    });
+
+    [Fact]
     public Task The_settings_say_what_saving_will_do_to_the_station() => ui.Run(() =>
     {
         var stored = new AppSettings { MyCall = "M0LTE", Interface = new InterfaceSettings { ContainerId = "aioc", CaptureEndpointId = "in", RenderEndpointId = "out" } };

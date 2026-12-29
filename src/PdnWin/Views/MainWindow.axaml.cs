@@ -55,9 +55,9 @@ public partial class MainWindow : Window
         SetUpChrome();
 
         _dock.Register(new DockPane("spectrum", "Spectrum", Bound(new SpectrumView { Margin = new Thickness(0, 4, 0, 0) },
-            (SpectrumView.FeedProperty, "Band"), (SpectrumView.PassbandProperty, "Passband"), (SpectrumView.SpanHzProperty, "Settings.Ui.SpanHz"))));
+            (SpectrumView.FeedProperty, "Band"), (SpectrumView.PassbandProperty, "Passband"), (SpectrumView.SpanHzProperty, "SpanHz"))));
         _dock.Register(new DockPane("waterfall", "Waterfall", Bound(new WaterfallView(),
-            (WaterfallView.FeedProperty, "Band"), (WaterfallView.SpanHzProperty, "Settings.Ui.SpanHz"),
+            (WaterfallView.FeedProperty, "Band"), (WaterfallView.SpanHzProperty, "SpanHz"),
             (WaterfallView.FloorDbProperty, "Settings.Ui.WaterfallFloorDb"), (WaterfallView.TopDbProperty, "Settings.Ui.WaterfallTopDb"))));
         _dock.Register(new DockPane("heard", "Heard", WithEmptyHint(Bound(new ListBox(), (ItemsControl.ItemsSourceProperty, "Heard.Stations")),
             "Heard.Stations.Count", "Stations appear here as they are heard, most recent first.")));

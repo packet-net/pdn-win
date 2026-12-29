@@ -45,7 +45,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private bool _serialRts;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsOfdmFm))]
+    [NotifyPropertyChangedFor(nameof(ChannelAccessApplies))]
     private string _mode;
+
+    [ObservableProperty]
+    private int _ofdmFmBandwidthKhz;
 
     [ObservableProperty]
     private int _txDelayMs;
@@ -100,6 +105,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _serialDtr = settings.Interface.SerialDtr;
         _serialRts = settings.Interface.SerialRts;
         _mode = FmModes.IsOffered(settings.Modem.Mode) ? settings.Modem.Mode : FmModes.Default;
+        _ofdmFmBandwidthKhz = settings.Modem.OfdmFmBandwidthKhz;
         ChannelAccess a = settings.Modem.ChannelAccess;
         _txDelayMs = a.TxDelayMs;
         _txTailMs = a.TxTailMs;
@@ -120,6 +126,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     /// <summary>The FM modes.</summary>
     public IReadOnlyList<string> Modes { get; } = FmModes.Names;
+
+    /// <summary>Whether OFDM-FM is chosen: it sets its own channel access and bandwidth.</summary>
+    public bool IsOfdmFm => string.Equals(Mode, FmModes.OfdmFm, StringComparison.Ordinal);
+
+    /// <summary>Whether TXDELAY and TXTAIL apply to the chosen mode.</summary>
+    public bool ChannelAccessApplies => !IsOfdmFm;
 
     /// <summary>The PTT choices.</summary>
     public IReadOnlyList<PttKind> PttKinds { get; } = [PttKind.Cm108Hid, PttKind.Serial, PttKind.None];
@@ -254,6 +266,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             Modem = _original.Modem with
             {
                 Mode = Mode,
+                OfdmFmBandwidthKhz = Math.Max(OfdmFmBandwidthKhz, 0),
                 ChannelAccess = new ChannelAccess(TxDelayMs: Math.Clamp(TxDelayMs, 10, 2550), TxTailMs: Math.Clamp(TxTailMs, 0, 2550)),
             },
             Sessions = _original.Sessions with

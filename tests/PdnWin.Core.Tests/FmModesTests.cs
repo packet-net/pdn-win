@@ -25,6 +25,7 @@ public class FmModesTests
     public void A_mode_without_curated_words_gets_a_description_from_its_fm_profile()
     {
         FmModes.All.Should().Contain(m => m.Mode == "afsk1200" && m.Description.Contains("1200 AFSK", StringComparison.Ordinal));
+        FmModes.All.Should().Contain(m => m.Mode == "qpsk3600" && m.Description.Contains("12.5 kHz", StringComparison.Ordinal));
         FmModes.All.Should().Contain(m => m.Mode == OfdmFmFramePort.ModeName && m.Description.Contains("OFDM-FM", StringComparison.Ordinal));
 
         string generated = FmModes.Describe("fsk9600-a-mode-from-a-newer_library");

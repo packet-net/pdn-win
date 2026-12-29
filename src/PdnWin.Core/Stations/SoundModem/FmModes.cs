@@ -30,7 +30,7 @@ public static class FmModes
         ["afsk1200-il2p-nocrc"] = "1200 AFSK, IL2P without CRC - plain IL2P stations",
         ["afsk1200-fx25"] = "1200 AFSK, AX.25 + FX.25 FEC - Dire Wolf FX.25",
         ["afsk1200-fx25rx"] = "1200 AFSK, AX.25, FX.25 on receive only",
-        ["qpsk3600"] = "3600 QPSK, IL2P+CRC - NinoTNC; 5 kHz deviation, a 25 kHz channel",
+        ["qpsk3600"] = "3600 QPSK, IL2P+CRC - NinoTNC; 2.5 kHz deviation, a 12.5 kHz channel",
         ["fsk9600"] = "9600 GFSK, AX.25 - through a radio's 9600 data socket",
         ["fsk9600-il2p"] = "9600 GFSK, IL2P+CRC - through a radio's 9600 data socket",
         ["fsk4800-il2p"] = "4800 GFSK, IL2P+CRC - through a radio's data socket",

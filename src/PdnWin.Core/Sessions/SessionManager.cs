@@ -70,6 +70,7 @@ public sealed class SessionManager : IAsyncDisposable
         _transport = transport;
         _options = options;
         _time = time ?? TimeProvider.System;
+        var tuningHost = transport as ISessionTuningHost;
         _listener = new Ax25Listener(transport, new Ax25ListenerOptions
         {
             MyCall = options.MyCall,
@@ -77,7 +78,11 @@ public sealed class SessionManager : IAsyncDisposable
             PreferExtendedConnect = false,
             PreConnectXidNegotiatesSrej = true,
             RestartT1OnTxComplete = transport is ITxCompletionTransport,
-            ConfigureSession = link => link.DataLinkSignalEmitted += OnSignal,
+            ConfigureSession = link =>
+            {
+                link.DataLinkSignalEmitted += OnSignal;
+                tuningHost?.ConfigureSession(link);
+            },
         });
         _listener.AcceptIncoming = options.AcceptIncoming;
         _listener.SessionAccepted += OnAccepted;
@@ -237,6 +242,14 @@ public sealed class SessionManager : IAsyncDisposable
         }
     }
 
+    internal Ax25Session? SessionFor(Callsign peer)
+    {
+        lock (_gate)
+        {
+            return _owners.TryGetValue(peer, out Owner? owner) ? owner.Link : null;
+        }
+    }
+
     internal Task ReconnectAsync(PacketSession session, CancellationToken cancellationToken) =>
         session.State == LinkState.Disconnected ? DialAsync(session, cancellationToken) : Task.CompletedTask;
 
@@ -253,7 +266,10 @@ public sealed class SessionManager : IAsyncDisposable
         budget.CancelAfter(_options.ConnectTimeout);
         try
         {
-            Ax25Session link = await _listener.ConnectAsync(session.Remote, budget.Token).ConfigureAwait(false);
+            bool extended = _transport is ISessionModePolicy { ExtendedConnect: true };
+            bool preConnectXid = _transport is not ISessionModePolicy { PreConnectXidNegotiatesSrej: false };
+            Ax25Session link = await _listener.ConnectAsync(
+                session.Remote, _options.MyCall, extended, preConnectXid, budget.Token).ConfigureAwait(false);
             lock (_gate)
             {
                 if (_owners.TryGetValue(session.Remote, out Owner? owner) && ReferenceEquals(owner.Session, session))
