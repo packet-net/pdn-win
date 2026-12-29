@@ -169,6 +169,14 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         ILinkAdvisor advice = (ILinkAdvisor)_one.Transport;
         int bursts = 0;
         int busyChanges = 0;
+        var notices = new List<string>();
+        _one.Notice += notice =>
+        {
+            lock (notices)
+            {
+                notices.Add(notice.Text);
+            }
+        };
         advice.BurstFinished += _ => Interlocked.Increment(ref bursts);
         advice.BusyChanged += () => Interlocked.Increment(ref busyChanges);
 
@@ -203,6 +211,22 @@ public sealed class OfdmFmStationTests : IAsyncDisposable
         (await line.Task.WaitAsync(Patience, TestContext.Current.CancellationToken)).Should().Be("73 de M0LTE-9");
         Volatile.Read(ref bursts).Should().BeGreaterThan(0, "received bursts are reported to the listener as advice");
         Volatile.Read(ref busyChanges).Should().BeGreaterThan(0);
+
+        bool sawRate = false;
+        for (int i = 0; i < 60 && !sawRate; i++)
+        {
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+            lock (notices)
+            {
+                sawRate = notices.Any(n => n.Contains("kbit/s", StringComparison.Ordinal));
+            }
+        }
+
+        sawRate.Should().BeTrue("the modem's speed decisions reach the operator's log");
+        lock (notices)
+        {
+            notices.Should().Contain(n => n.StartsWith("ofdm-fm:", StringComparison.Ordinal));
+        }
 
         // Switching mode with a live session keeps it: the session's pre-OFDM-FM timers are
         // restored on its stack thread and the catalogue mode carries the next line.

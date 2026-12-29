@@ -74,6 +74,9 @@ public sealed class WindowTests(Ui ui) : IDisposable
             model.Status.Should().Be(StationStatus.Live);
             model.StatusText.Should().Contain(FmModes.OfdmFm);
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("ofdm-fm: the modem owns channel access", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("carrier sense:", StringComparison.Ordinal));
+            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSenseDetail.Should().Contain("FM squelch shape");
 
             await model.ApplySettingsAsync(model.Settings with { Modem = model.Settings.Modem with { Mode = "afsk1200" } });
             model.Status.Should().Be(StationStatus.Live, "a mode change is taken on the running station");
@@ -196,6 +199,50 @@ public sealed class WindowTests(Ui ui) : IDisposable
             Ui.Settle();
             Visible(window, "GpioBox").Should().BeFalse();
             SerialRowVisible(window).Should().BeFalse();
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task The_settings_show_the_carrier_sense_source_and_edit_the_tait_fields() => ui.Run(() =>
+    {
+        var model = new SettingsViewModel(new AppSettings(), null);
+        var window = new SettingsWindow(model);
+        window.Show();
+        Ui.Settle();
+
+        try
+        {
+            model.CarrierSenseKind.Should().Be(CarrierSenseKind.Audio);
+            model.IsTaitCarrier.Should().BeFalse();
+            Control port = window.GetVisualDescendants().OfType<Control>()
+                .Single(c => Avalonia.Automation.AutomationProperties.GetName(c) == "Tait control port");
+            port.IsEffectivelyVisible.Should().BeFalse();
+
+            model.CarrierSenseKind = CarrierSenseKind.TaitCcdi;
+            Ui.Settle();
+            model.IsTaitCarrier.Should().BeTrue();
+            port.IsEffectivelyVisible.Should().BeTrue();
+
+            model.TaitPort = "/dev/ttyUSB0";
+            model.TaitBaud = 28800;
+            model.TaitBusyAboveDbm = -75;
+            CarrierSenseSettings built = model.Build().CarrierSense;
+            built.Kind.Should().Be(CarrierSenseKind.TaitCcdi);
+            built.TaitPort.Should().Be("/dev/ttyUSB0");
+            built.TaitBaud.Should().Be(28800);
+            built.TaitBusyAboveDbm.Should().Be(-75);
+
+            model.TaitBaud = 50;
+            model.TaitBusyAboveDbm = 5;
+            built = model.Build().CarrierSense;
+            built.TaitBaud.Should().Be(300);
+            built.TaitBusyAboveDbm.Should().Be(0, "a positive threshold means DCD only");
         }
         finally
         {

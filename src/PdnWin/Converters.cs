@@ -62,6 +62,13 @@ internal static class Converters
     /// <summary>True for serial PTT, which is when the port and its lines matter.</summary>
     public static readonly IValueConverter PttIsSerial = new FuncValueConverter<PttKind, bool>(kind => kind == PttKind.Serial);
 
+    /// <summary>A carrier-sense source as the operator knows it.</summary>
+    public static readonly IValueConverter CarrierSenseLabel = new FuncValueConverter<CarrierSenseKind, string>(kind => kind switch
+    {
+        CarrierSenseKind.TaitCcdi => "Tait CCDI radio (DCD and RSSI)",
+        _ => "Audio (FM receiver squelch shape)",
+    });
+
     /// <summary>"12.3 dB".</summary>
     public static readonly IValueConverter Db = new FuncValueConverter<double, string>(db => db.ToString("0.0 'dB'", CultureInfo.InvariantCulture));
 }

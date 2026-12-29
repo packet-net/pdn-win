@@ -1,5 +1,9 @@
+using System.Globalization;
+using System.Text;
 using System.Threading.Channels;
+using M0LTE.OfdmFm;
 using Packet.Ax25.ModemHost;
+using Packet.ModemHost;
 using Packet.SoundModem.Modems.OfdmFmStation;
 using OfdmFmLinkTuning = Packet.Ax25.OfdmFm.OfdmFmLinkTuning;
 
@@ -13,10 +17,14 @@ namespace PdnWin.Core.Stations.SoundModem;
 internal sealed class OfdmFmBackend : IDisposable
 {
     private readonly Channel<(byte[] Frame, DateTimeOffset At)> _monitor = Channel.CreateUnbounded<(byte[], DateTimeOffset)>();
+    private readonly Channel<StationNotice> _diagnostics = Channel.CreateBounded<StationNotice>(
+        new BoundedChannelOptions(2048) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     private readonly Action<HeardFrame> _frameHeard;
     private readonly Action<Exception>? _monitorFaulted;
+    private readonly Action<StationNotice>? _diagnosticSink;
     private readonly TimeProvider _time;
     private readonly Task _monitorPump;
+    private readonly Task _diagnosticPump;
     private readonly Lock _reportGate = new();
     private DateTimeOffset _lastCompleted;
     private HashSet<string> _reportedFrames = [];
@@ -31,7 +39,8 @@ internal sealed class OfdmFmBackend : IDisposable
         ModemAx25Transport frames,
         TimeProvider time,
         Action<HeardFrame> frameHeard,
-        Action<Exception>? monitorFaulted = null)
+        Action<Exception>? monitorFaulted = null,
+        Action<StationNotice>? diagnosticSink = null)
     {
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(tuning);
@@ -47,8 +56,14 @@ internal sealed class OfdmFmBackend : IDisposable
         _time = time;
         _frameHeard = frameHeard;
         _monitorFaulted = monitorFaulted;
+        _diagnosticSink = diagnosticSink;
         Port.FrameReceived += OnFrameReceived;
+        Host.Trace += OnTrace;
+        Host.LinkState += OnLinkState;
+        Host.BurstNotDecoded += OnBurstNotDecoded;
+        Host.ModemSent += OnModemSent;
         _monitorPump = Task.Run(MonitorLoop);
+        _diagnosticPump = Task.Run(DiagnosticLoop);
     }
 
     public OfdmFmStationHost Host { get; }
@@ -106,7 +121,12 @@ internal sealed class OfdmFmBackend : IDisposable
         try
         {
             Port.FrameReceived -= OnFrameReceived;
+            Host.Trace -= OnTrace;
+            Host.LinkState -= OnLinkState;
+            Host.BurstNotDecoded -= OnBurstNotDecoded;
+            Host.ModemSent -= OnModemSent;
             _monitor.Writer.TryComplete();
+            _diagnostics.Writer.TryComplete();
             try
             {
                 Sessions.Dispose();
@@ -149,6 +169,14 @@ internal sealed class OfdmFmBackend : IDisposable
             catch (TimeoutException)
             {
             }
+
+            try
+            {
+                await _diagnosticPump.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
         }
     }
 
@@ -158,6 +186,91 @@ internal sealed class OfdmFmBackend : IDisposable
     // formatter, the UI) runs there.
     private void OnFrameReceived(byte[] frame) =>
         _monitor.Writer.TryWrite((frame, _time.GetUtcNow()));
+
+    private void OnTrace(TraceEvent line) => Enqueue(line.Text);
+
+    private void OnLinkState(LinkStateEvent e)
+    {
+        if (e.Address.IsEveryone || e.Address.IsKeyOnly || e.Address.Bytes.IsEmpty)
+        {
+            return;
+        }
+
+        string peer = Encoding.ASCII.GetString(e.Address.Bytes);
+        if (e.Gone)
+        {
+            Enqueue(peer + " gone");
+            return;
+        }
+
+        if (!e.Located)
+        {
+            Enqueue(string.Create(CultureInfo.InvariantCulture, $"{peer} first contact, {e.DatagramRoom} bytes a burst"));
+            return;
+        }
+
+        string rate = e.RateBitsPerSecond is double outBits ? Kbit(outBits) + " kbit/s out" : "rate unknown";
+        string back = e.RecommendedRateBitsPerSecond is double backBits ? Kbit(backBits) + " back" : "no back rate";
+        string knowledge = e.Knowledge switch
+        {
+            LinkKnowledge.Report => "report",
+            LinkKnowledge.OwnEstimate => "estimate",
+            LinkKnowledge.FirstContact => "first contact",
+            _ => "configured",
+        };
+        string path = e.PathState switch
+        {
+            LinkPathState.Up => "path up",
+            LinkPathState.BeingQueried => "path queried",
+            LinkPathState.Gone => "path gone",
+            _ => "path unknown",
+        };
+        Enqueue(string.Create(
+            CultureInfo.InvariantCulture,
+            $"{peer} {rate}, {back}, {e.DatagramRoom} bytes a burst, {knowledge}, {e.AgeSeconds:0} s old, {path}"));
+    }
+
+    private void OnBurstNotDecoded(BurstNotDecodedEvent e)
+    {
+        string peer = Encoding.ASCII.GetString(e.Address.Bytes);
+        Enqueue(peer + " heard a burst from us and could not decode it");
+    }
+
+    private void OnModemSent(ModemSentEvent e)
+    {
+        if (e.Kind == ModemSentKind.Clash)
+        {
+            Enqueue("station number clash, moving to another number");
+        }
+    }
+
+    private void Enqueue(string text) =>
+        _diagnostics.Writer.TryWrite(new StationNotice(NoticeLevel.Info, "ofdm-fm: " + text));
+
+    private static string Kbit(double bitsPerSecond) =>
+        (bitsPerSecond / 1000.0).ToString(bitsPerSecond < 1000 ? "0.00" : "0.0", CultureInfo.InvariantCulture);
+
+    private async Task DiagnosticLoop()
+    {
+        try
+        {
+            await foreach (StationNotice notice in _diagnostics.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                try
+                {
+                    _diagnosticSink?.Invoke(notice);
+                }
+                catch (Exception)
+                {
+                    // A UI subscriber's fault must not end the modem's diagnostic pump.
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // The channel was completed or the pipeline is being torn down.
+        }
+    }
 
     private async Task MonitorLoop()
     {

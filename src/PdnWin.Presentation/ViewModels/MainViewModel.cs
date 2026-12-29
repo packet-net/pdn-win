@@ -157,6 +157,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string _lastNotice = string.Empty;
 
     [ObservableProperty]
+    private string _carrierSourceLabel = "AUDIO";
+
+    [ObservableProperty]
+    private string _carrierSenseDetail = "Carrier sense: none";
+
+    [ObservableProperty]
+    private string _signalText = string.Empty;
+
+    private string? _lastCarrierState;
+
+    [ObservableProperty]
     private string? _hygieneWarning;
 
     /// <summary>A newer release than this one, once the update check has found it; null until then.</summary>
@@ -445,6 +456,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Callsign = Settings.MyCall,
             OccupiedBandwidthKhz = Settings.Modem.OfdmFmBandwidthKhz <= 0 ? null : Settings.Modem.OfdmFmBandwidthKhz,
             StateDirectory = Path.GetDirectoryName(_store.FilePath) ?? Core.AppIdentity.DataDirectory,
+            CarrierSense = Settings.CarrierSense,
             ChannelAccess = Settings.Modem.ChannelAccess,
             Modes = FmModes.Names,
         });
@@ -455,6 +467,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         station.FrameHeard += frame => OnFrame(frame, generation);
         station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
         station.Notice += notice => OnUi(() => Note(notice));
+        UpdateCarrierSense(announce: true);
         if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
         {
             Note(new StationNotice(NoticeLevel.Info, SoundModemStation.OfdmFmGuidance));
@@ -524,6 +537,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         LevelsAvailable = false;
         Transmitting = false;
         ChannelBusy = false;
+        CarrierSourceLabel = "AUDIO";
+        SignalText = string.Empty;
+        CarrierSenseDetail = "Carrier sense: none";
+        _lastCarrierState = null;
         if (Status != StationStatus.Fault)
         {
             Status = StationStatus.Offline;
@@ -948,6 +965,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void FastTick()
     {
         ChannelBusy = _station is { } station && station.ChannelBusy && !Transmitting;
+        UpdateCarrierSense(announce: false);
         if (Clipping && DateTime.UtcNow > _clipUntil)
         {
             Clipping = false;
@@ -984,9 +1002,42 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void Note(StationNotice notice)
     {
         LastNotice = notice.Text;
-        if (notice.Level != NoticeLevel.Info || notice.Text.StartsWith("tx test", StringComparison.Ordinal) || notice.Text.StartsWith("mode", StringComparison.Ordinal) || notice.Text.StartsWith("ofdm-fm", StringComparison.Ordinal))
+        Sessions.Console.Note(notice.Text);
+    }
+
+    private void UpdateCarrierSense(bool announce)
+    {
+        CarrierSenseStatus status = _station is ICarrierSenseFeature feature
+            ? feature.CarrierSense
+            : new CarrierSenseStatus(CarrierSenseSource.None, "no station");
+        CarrierSourceLabel = status.Source switch
         {
-            Sessions.Console.Note(notice.Text);
+            CarrierSenseSource.Radio => "RADIO",
+            CarrierSenseSource.Audio => "AUDIO",
+            _ => "NONE",
+        };
+        SignalText = status.RssiDbm is double dbm
+            ? string.Create(CultureInfo.InvariantCulture, $"{dbm:0} dBm")
+            : string.Empty;
+        string detail = "Carrier sense: " + status.Description;
+        if (status.DetectorLevelDb is double level)
+        {
+            detail += status.DetectorThresholdDb is double threshold
+                ? string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} dB, fires at {threshold:0.0} dB")
+                : string.Create(CultureInfo.InvariantCulture, $"; reading {level:0.0} dB");
+        }
+
+        if (status.Problem is { } problem)
+        {
+            detail += " - " + problem;
+        }
+
+        CarrierSenseDetail = detail;
+        string state = status.Problem ?? (status.LinkDown ? "link down" : string.Empty);
+        if (announce || !string.Equals(state, _lastCarrierState, StringComparison.Ordinal))
+        {
+            _lastCarrierState = state;
+            Sessions.Console.Note("carrier sense: " + status.Description + (state.Length > 0 ? " - " + state : string.Empty));
         }
     }
 

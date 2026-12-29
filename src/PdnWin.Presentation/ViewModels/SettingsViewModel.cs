@@ -53,6 +53,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private int _ofdmFmBandwidthKhz;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTaitCarrier))]
+    private CarrierSenseKind _carrierSenseKind;
+
+    [ObservableProperty]
+    private string? _taitPort;
+
+    [ObservableProperty]
+    private int _taitBaud;
+
+    [ObservableProperty]
+    private int _taitBusyAboveDbm;
+
+    [ObservableProperty]
     private int _txDelayMs;
 
     [ObservableProperty]
@@ -116,6 +129,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _beaconMinutes = settings.Beacon.IntervalMinutes;
         _beaconPath = settings.Beacon.Path;
         _beaconText = settings.Beacon.Text;
+        _carrierSenseKind = settings.CarrierSense.Kind;
+        _taitPort = settings.CarrierSense.TaitPort;
+        _taitBaud = settings.CarrierSense.TaitBaud;
+        _taitBusyAboveDbm = settings.CarrierSense.TaitBusyAboveDbm;
     }
 
     /// <summary>Discovered interfaces, radio interfaces first.</summary>
@@ -132,6 +149,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     /// <summary>Whether TXDELAY applies to the chosen mode (OFDM-FM sets its own keyup lead-in).</summary>
     public bool ChannelAccessApplies => !IsOfdmFm;
+
+    /// <summary>Whether a Tait radio's control port is the carrier-sense source.</summary>
+    public bool IsTaitCarrier => CarrierSenseKind == CarrierSenseKind.TaitCcdi;
+
+    /// <summary>The carrier-sense choices.</summary>
+    public IReadOnlyList<CarrierSenseKind> CarrierSenseKinds { get; } =
+        [CarrierSenseKind.Audio, CarrierSenseKind.TaitCcdi];
 
     /// <summary>The PTT choices.</summary>
     public IReadOnlyList<PttKind> PttKinds { get; } = [PttKind.Cm108Hid, PttKind.Serial, PttKind.None];
@@ -281,6 +305,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 IntervalMinutes = Math.Max(5, BeaconMinutes),
                 Path = BeaconPath.Trim().ToUpperInvariant(),
                 Text = BeaconText,
+            },
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind,
+                TaitPort = string.IsNullOrWhiteSpace(TaitPort) ? null : TaitPort.Trim(),
+                TaitBaud = Math.Clamp(TaitBaud <= 0 ? 28800 : TaitBaud, 300, 115200),
+                TaitBusyAboveDbm = TaitBusyAboveDbm < 0 ? TaitBusyAboveDbm : 0,
             },
         };
     }

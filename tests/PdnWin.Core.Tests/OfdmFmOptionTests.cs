@@ -1,3 +1,4 @@
+using PdnWin.Core.Settings;
 using PdnWin.Core.Stations;
 using PdnWin.Core.Stations.Simulation;
 using PdnWin.Core.Stations.SoundModem;
@@ -37,6 +38,37 @@ public class OfdmFmOptionTests
         await station.SetOccupiedBandwidthAsync(11, TestContext.Current.CancellationToken);
         await station.SetModeAsync(FmModes.OfdmFm, TestContext.Current.CancellationToken);
         station.OccupiedBandwidthKhz.Should().Be(11, "the mode built later uses the current cap");
+    }
+
+    [Fact]
+    public async Task Audio_carrier_sense_says_what_it_is_and_a_missing_tait_port_falls_back_with_a_reason()
+    {
+        using var toRadio = new AudioWire(48000);
+        using var fromRadio = new AudioWire(48000);
+        var card = new WiredSoundCard("test", fromRadio, toRadio);
+        await using (var audio = new SoundModemStation(card, new SoundModemStationOptions { Mode = "afsk1200" }))
+        {
+            audio.CarrierSense.Source.Should().Be(CarrierSenseSource.Audio);
+            audio.CarrierSense.Description.Should().Contain("FM squelch shape");
+            audio.CarrierSense.Problem.Should().BeNull();
+        }
+
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        await using var fallback = new SoundModemStation(_cardWith(fromRadio, toRadio), new SoundModemStationOptions
+        {
+            Mode = "afsk1200",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        });
+        fallback.CarrierSense.Source.Should().Be(CarrierSenseSource.Audio);
+        fallback.CarrierSense.Problem.Should().Contain("Tait CCDI");
+        fallback.CarrierSense.Problem.Should().Contain(missing);
+
+        static WiredSoundCard _cardWith(AudioWire fromRadio, AudioWire toRadio) =>
+            new("fallback", fromRadio, toRadio);
     }
 
     [Fact]

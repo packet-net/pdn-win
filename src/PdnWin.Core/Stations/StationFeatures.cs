@@ -54,6 +54,42 @@ public interface IModeFeature
     Task SetModeAsync(string mode, CancellationToken cancellationToken = default);
 }
 
+/// <summary>Where a station's carrier detect comes from.</summary>
+public enum CarrierSenseSource
+{
+    /// <summary>No carrier detection is available.</summary>
+    None,
+
+    /// <summary>The shape of the receiver's audio: an FM receiver quieting when a carrier arrives.</summary>
+    Audio,
+
+    /// <summary>A radio's own DCD events and RSSI meter over its control link (a Tait CCDI).</summary>
+    Radio,
+}
+
+/// <summary>A station's current carrier-detect source and reading.</summary>
+/// <param name="Source">Where the answers come from.</param>
+/// <param name="Description">What the source is, for the DCD tooltip and the log.</param>
+/// <param name="RssiDbm">The radio's last RSSI reading, when it has one.</param>
+/// <param name="DetectorLevelDb">The detector's last reading on its own scale, when known.</param>
+/// <param name="DetectorThresholdDb">The reading at which that detector asserts busy.</param>
+/// <param name="LinkDown">True when a radio control link is configured but not answering.</param>
+/// <param name="Problem">What is wrong with the source, if anything.</param>
+public sealed record CarrierSenseStatus(
+    CarrierSenseSource Source,
+    string Description,
+    double? RssiDbm = null,
+    double? DetectorLevelDb = null,
+    double? DetectorThresholdDb = null,
+    bool LinkDown = false,
+    string? Problem = null);
+
+/// <summary>A device that can say where its carrier sense comes from and what it last read.</summary>
+public interface ICarrierSenseFeature
+{
+    CarrierSenseStatus CarrierSense { get; }
+}
+
 /// <summary>A device that can transmit a test tone for setting transmit level.</summary>
 public interface ITxTestFeature
 {

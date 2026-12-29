@@ -59,9 +59,11 @@
             </StackPanel>
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0" Spacing="0">
-                <StackPanel Orientation="Horizontal" Margin="0,0,16,0" ToolTip.Tip="Channel busy: someone else is transmitting">
+                <StackPanel Orientation="Horizontal" Margin="0,0,16,0" ToolTip.Tip="{Binding CarrierSenseDetail}">
                     <c:Lamp IsOn="{Binding ChannelBusy}" Color="#7BD88F" Width="12" Height="12" />
                     <TextBlock Text="DCD" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Muted}" Margin="6,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding CarrierSourceLabel}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AmberDim}" Margin="5,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SignalText}" FontFamily="{StaticResource Mono}" FontSize="10" Foreground="{StaticResource Muted}" Margin="6,0,0,0" VerticalAlignment="Center" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,0,18,0" ToolTip.Tip="We are transmitting">
                     <c:Lamp IsOn="{Binding Transmitting}" Color="#FF5A42" Width="12" Height="12" />

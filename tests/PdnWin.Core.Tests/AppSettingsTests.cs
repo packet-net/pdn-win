@@ -83,4 +83,22 @@ public class AppSettingsTests
         AppSettings afsk = OnAir with { Modem = OnAir.Modem with { Mode = "afsk1200" } };
         afsk.NeedsRestartFor(afsk with { Modem = afsk.Modem with { OfdmFmBandwidthKhz = 16 } }).Should().BeFalse("the cap is ignored by catalogue modes");
     }
+
+    [Fact]
+    public void Carrier_sense_defaults_to_audio_and_a_source_change_restarts_the_station()
+    {
+        new AppSettings().CarrierSense.Kind.Should().Be(CarrierSenseKind.Audio);
+        new AppSettings().CarrierSense.TaitBaud.Should().Be(28800);
+        AppSettings tait = OnAir with
+        {
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = "/dev/ttyUSB0",
+                TaitBusyAboveDbm = -75,
+            },
+        };
+        OnAir.NeedsRestartFor(tait).Should().BeTrue();
+        tait.NeedsRestartFor(tait with { CarrierSense = tait.CarrierSense with { TaitBusyAboveDbm = -80 } }).Should().BeTrue();
+    }
 }

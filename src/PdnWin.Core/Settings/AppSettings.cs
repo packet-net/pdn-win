@@ -39,6 +39,9 @@ public sealed record AppSettings
     /// <summary>The window, the dock layout and other display choices.</summary>
     public UiSettings Ui { get; init; } = new();
 
+    /// <summary>Where carrier sense comes from.</summary>
+    public CarrierSenseSettings CarrierSense { get; init; } = new();
+
     /// <summary>Whether enough is set to put a station on the air.</summary>
     [JsonIgnore]
     public bool IsComplete =>
@@ -58,12 +61,40 @@ public sealed record AppSettings
         return !string.Equals(MyCall, next.MyCall, StringComparison.OrdinalIgnoreCase)
             || Opened(Interface) != Opened(next.Interface)
             || Modem.CentreFrequencyHz != next.Modem.CentreFrequencyHz
+            || CarrierSense != next.CarrierSense
             || ((string.Equals(Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal)
                     || string.Equals(next.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
                 && Modem.OfdmFmBandwidthKhz != next.Modem.OfdmFmBandwidthKhz);
 
         static InterfaceSettings Opened(InterfaceSettings i) => i with { Name = null, CaptureLevelDb = null, RenderLevelDb = null };
     }
+}
+
+/// <summary>Where the station reads carrier detect from.</summary>
+public enum CarrierSenseKind
+{
+    /// <summary>The shape of the receiver's audio (the squelch quieting of an FM receiver).</summary>
+    Audio,
+
+    /// <summary>A Tait TM8100/TM8200 radio's control port: its own DCD events and RSSI meter.</summary>
+    TaitCcdi,
+}
+
+/// <summary>Carrier-sense settings: the audio fallback, or a Tait radio's control channel.</summary>
+public sealed record CarrierSenseSettings
+{
+    /// <summary>Which source to use.</summary>
+    public CarrierSenseKind Kind { get; init; } = CarrierSenseKind.Audio;
+
+    /// <summary>The Tait radio's CCDI serial port (for example /dev/ttyUSB0 or COM4).</summary>
+    public string? TaitPort { get; init; }
+
+    /// <summary>The Tait control port's speed. 28800 is the factory default.</summary>
+    public int TaitBaud { get; init; } = 28800;
+
+    /// <summary>Also call the channel busy when the Tait's RSSI is above this many dBm; 0 means
+    /// the radio's DCD events alone.</summary>
+    public int TaitBusyAboveDbm { get; init; }
 }
 
 /// <summary>Which devices make up the radio interface.</summary>

@@ -29,6 +29,14 @@ Raspberry Pi OS it is also in the [packet-net apt repository](https://packet-net
   get a welcome text.
 - **Monitor**: every frame heard or sent, coloured by kind, with the modem's receive diagnostics
   (SNR, offset, level, FEC) under each one.
+- **Modem diagnostics**: the on-screen console carries the modem's own decisions as they happen.
+  For OFDM-FM that is the measured signal, each speed and format choice, path reports, key-up
+  lead/TXDELAY learning, hiss-floor and receiver-level hints; other modes report their notices and
+  diagnostics too.
+- **Carrier sense source**: audio FM squelch shaping by default, or a Tait TM8100/TM8200 CCDI
+  control port for the radio's own DCD events and RSSI meter (port, baud and optional RSSI
+  threshold in Settings). The DCD lamp shows `AUDIO` or `RADIO` and the radio's RSSI, with a
+  tooltip saying what is wrong if a radio falls back to audio.
 - **Heard**: who is on the channel, most recent first.
 - **Spectrum and waterfall**: the station page's look, each its own pane, with the callsign and
   SNR of every decoded frame tagged where it was heard.

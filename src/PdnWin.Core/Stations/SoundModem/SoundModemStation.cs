@@ -15,6 +15,7 @@ using Packet.SoundModem.Dsp;
 using Packet.SoundModem.Modems;
 using Packet.SoundModem.Modems.OfdmFmStation;
 using PdnWin.Core.Sessions;
+using PdnWin.Core.Settings;
 using OfdmFmLinkTuning = Packet.Ax25.OfdmFm.OfdmFmLinkTuning;
 
 namespace PdnWin.Core.Stations.SoundModem;
@@ -38,6 +39,9 @@ public sealed record SoundModemStationOptions
     /// <summary>Where the station keeps state that outlives a restart (the OFDM-FM identification
     /// time); null keeps none.</summary>
     public string? StateDirectory { get; init; }
+
+    /// <summary>Where carrier sense comes from: the audio shape, or a Tait radio's control port.</summary>
+    public CarrierSenseSettings CarrierSense { get; init; } = new();
 
     /// <summary>Channel access parameters.</summary>
     public ChannelAccess ChannelAccess { get; init; } = new();
@@ -72,7 +76,7 @@ public sealed record SoundModemStationOptions
 /// diagnostics, and is what the operator sees.</para>
 /// </remarks>
 public sealed class SoundModemStation :
-    IStationDevice, ISpectrumFeature, IInputLevelFeature, IModeFeature, ITxTestFeature, IChannelAccessFeature
+    IStationDevice, ISpectrumFeature, IInputLevelFeature, IModeFeature, ITxTestFeature, IChannelAccessFeature, ICarrierSenseFeature
 {
     private const int OfdmFmDspRate = 48000;
 
@@ -97,6 +101,8 @@ public sealed class SoundModemStation :
     private readonly IReadOnlyList<string> _modes;
     private readonly string? _callsign;
     private readonly string? _stateDirectory;
+    private readonly CarrierSenseSettings _carrierSenseSettings;
+    private readonly RadioCarrier? _radioCarrier;
     private readonly ReaderWriterLockSlim _pipelineUse = new(LockRecursionPolicy.NoRecursion);
     private readonly Lock _sessionGate = new();
     private readonly List<WeakReference<Ax25Session>> _observedSessions = [];
@@ -131,15 +137,64 @@ public sealed class SoundModemStation :
         _callsign = options.Callsign;
         _occupiedBandwidthKhz = options.OccupiedBandwidthKhz;
         _stateDirectory = options.StateDirectory;
+        _carrierSenseSettings = options.CarrierSense;
         _transport = new StationTransport(this);
         int cardRate = card.Input.SampleRate;
         _carrierSense = cardRate >= FmShapeBusyDetector.MinimumSampleRate ? new FmShapeBusyDetector(cardRate) : null;
-        _pipeline = Build(options.Mode);
-        _meter = new InputLevelMeter(_time);
-        Activate(_pipeline);
+        if (_carrierSenseSettings.Kind == CarrierSenseKind.TaitCcdi
+            && !string.IsNullOrWhiteSpace(_carrierSenseSettings.TaitPort))
+        {
+            _radioCarrier = RadioCarrier.Open(_carrierSenseSettings, line =>
+                Notice?.Invoke(new StationNotice(NoticeLevel.Warning, line)));
+        }
+
+        try
+        {
+            _pipeline = Build(options.Mode);
+            _meter = new InputLevelMeter(_time);
+            Activate(_pipeline);
+        }
+        catch
+        {
+            _radioCarrier?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw;
+        }
 
         _rxPump = new Thread(ReceivePump) { IsBackground = true, Name = "soundmodem-rx" };
         _rxPump.Start();
+    }
+
+    /// <inheritdoc />
+    public CarrierSenseStatus CarrierSense
+    {
+        get
+        {
+            if (_radioCarrier is { Opened: true } radio)
+            {
+                BusyReading? reading = radio.BusyReading;
+                return new CarrierSenseStatus(
+                    CarrierSenseSource.Radio, radio.Description, radio.LastRssiDbm,
+                    reading?.LevelDb, reading?.ThresholdDb, radio.LinkDown, radio.Problem);
+            }
+
+            string? problem = null;
+            if (_carrierSenseSettings.Kind == CarrierSenseKind.TaitCcdi)
+            {
+                problem = _radioCarrier is { } failed
+                    ? $"{failed.Description} unavailable ({failed.Error}); using audio"
+                    : "Tait CCDI selected but no control port is set; using audio";
+            }
+
+            BusyReading? audioReading = _carrierSense?.BusyReading;
+            return new CarrierSenseStatus(
+                _carrierSense is not null ? CarrierSenseSource.Audio : CarrierSenseSource.None,
+                _carrierSense is not null
+                    ? "FM squelch shape from the receiver audio"
+                    : "in-band energy (card below 48 kHz)",
+                DetectorLevelDb: audioReading?.LevelDb,
+                DetectorThresholdDb: audioReading?.ThresholdDb,
+                Problem: problem);
+        }
     }
 
     /// <inheritdoc />
@@ -481,7 +536,17 @@ public sealed class SoundModemStation :
                         }
                         finally
                         {
-                            _stopping.Dispose();
+                            try
+                            {
+                                if (_radioCarrier is not null)
+                                {
+                                    await _radioCarrier.DisposeAsync().ConfigureAwait(false);
+                                }
+                            }
+                            finally
+                            {
+                                _stopping.Dispose();
+                            }
                         }
                     }
                 }
@@ -561,7 +626,8 @@ public sealed class SoundModemStation :
         // Measured on air with GB7RDG and M9YYY-9 exchanging frames: our replies held 5 to 18 s,
         // and with frames arriving every few seconds, never sent at all. Where the detector has no
         // opinion (warming up, a dead or an additive path) the energy detector still answers.
-        var channel = new SoundModemChannel(dspRate, _time, channelBusySource: _carrierSense, audioFallback: _carrierSense is null);
+        IChannelBusySource? busySource = _radioCarrier is { Opened: true } ? _radioCarrier : _carrierSense;
+        var channel = new SoundModemChannel(dspRate, _time, channelBusySource: busySource, audioFallback: busySource is null);
         Apply(channel.Csma, _access);
 
         OfdmFmStationHost? ofdmHost = null;
@@ -621,7 +687,8 @@ public sealed class SoundModemStation :
                 ofdmFrames = new ModemAx25Transport(ofdmPort, ofdmHost, _time);
                 ofdmBackend = new OfdmFmBackend(
                     ofdmHost, ofdmTuning, ofdmPort, ofdmFrames, _time, frame => FrameHeard?.Invoke(frame),
-                    ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "monitor: " + ex.Message)));
+                    ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "monitor: " + ex.Message)),
+                    notice => Notice?.Invoke(notice));
                 ofdmFrames.Warning += line => Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "ofdm-fm: " + line));
             }
             else
