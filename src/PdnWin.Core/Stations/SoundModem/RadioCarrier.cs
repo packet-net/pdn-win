@@ -66,9 +66,9 @@ internal sealed record RadioCarrierTiming
     /// <summary>RSSI poll for an RSSI threshold: fast enough to catch a short burst.</summary>
     public TimeSpan RssiThresholdPoll { get; init; } = TimeSpan.FromMilliseconds(100);
 
-    /// <summary>RSSI poll for the display only (DCD-only mode). Also keeps the link probed:
-    /// a radio boot cannot fit between 100 ms polls, so a power cycle shows up as a timeout and
-    /// invalidates the old DCD verdict.</summary>
+    /// <summary>RSSI poll for the display only (DCD-only mode). Also keeps the link probed often
+    /// enough that a normal radio reboot overlaps a poll and shows up as a timeout, which
+    /// invalidates the old DCD verdict (a RadioRestarted report does so as well).</summary>
     public TimeSpan RssiDisplayPoll { get; init; } = TimeSpan.FromMilliseconds(100);
 
     /// <summary>How often PROGRESS is turned on again while the link is healthy. A radio power
@@ -116,6 +116,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
     private bool _progressOn;
     private string? _progressError;
     private bool _progressNoticeSent;
+    private bool _recoveryNoticePending;
     private bool _rssiKnown;
     private double _rssiDbm;
     private int _rssiFailures;
@@ -483,7 +484,8 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
             _trouble = null;
             _rssiKnown = false;
             _rssiError = null;
-            _progressNoticeSent = true;
+            _progressNoticeSent = false;
+            _recoveryNoticePending = true;
             _restartPending = true;
         }
     }
@@ -564,7 +566,8 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                         await radio.SetProgressMessagesAsync(true, token).ConfigureAwait(false);
                         lock (_gate)
                         {
-                            recovered = _progressNoticeSent;
+                            recovered = _recoveryNoticePending;
+                            _recoveryNoticePending = false;
                             _progressAttempted = true;
                             _progressOn = true;
                             _progressError = null;
@@ -705,7 +708,8 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 _progressOn = false;
                 _progressError = null;
                 _trouble = null;
-                _progressNoticeSent = true;
+                _progressNoticeSent = false;
+                _recoveryNoticePending = true;
                 _rssiKnown = false;
                 _rssiError = null;
                 _rssiFailures = 0;
@@ -795,8 +799,9 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         }
 
         // A radio that is booting can answer with a CCDI error where a query was expected. Only
-        // "unsupported command" and "parameter error" are the deterministic replies of a radio
-        // that will never support the query; anything else means it did not answer properly.
+        // "unsupported command", "parameter error" and "command not accepted in current
+        // configuration" are deterministic replies of a radio that will not accept the query;
+        // anything else means it did not answer properly.
         return e is TaitCcdiException ccdi
             && ccdi.Error is not { Category: '0', ErrorNumber: 0x01 or 0x03 or 0x06 };
     }

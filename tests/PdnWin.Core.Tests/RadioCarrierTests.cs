@@ -209,6 +209,39 @@ public class RadioCarrierTests
     }
 
     [Fact]
+    public async Task A_failed_progress_enable_after_a_restart_warns_and_recovery_is_announced()
+    {
+        var audio = new AudioFallback { Busy = false };
+        var radio = new FakeRadio();
+        bool refuse = false;
+        radio.OnSetProgress = _ => refuse
+            ? Task.FromException(new TimeoutException("still booting"))
+            : Task.CompletedTask;
+        var notices = new ConcurrentQueue<string>();
+        var timing = FastTiming() with
+        {
+            ProgressRecheck = TimeSpan.FromSeconds(30),
+            ProbeRetry = TimeSpan.FromMilliseconds(20),
+            FaultPoll = TimeSpan.FromMilliseconds(10),
+        };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, notices.Enqueue, audio, _ => radio, timing);
+
+        await WaitUntilAsync(() => radio.ProgressCalls > 0, "progress enabled");
+        radio.SetBusy(false);
+        refuse = true;
+        radio.Restart();
+        await WaitUntilAsync(
+            () => notices.Any(n => n.Contains("would not enable PROGRESS messages", StringComparison.Ordinal)),
+            "the failed PROGRESS enable after the restart is reported");
+
+        refuse = false;
+        await WaitUntilAsync(
+            () => notices.Any(n => n.Contains("radio is answering, PROGRESS messages on", StringComparison.Ordinal)),
+            "the recovery after the failed enable is announced");
+    }
+
+    [Fact]
     public async Task A_control_port_out_of_command_mode_falls_open_until_it_returns()
     {
         var audio = new AudioFallback { Busy = true };
