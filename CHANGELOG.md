@@ -5,6 +5,24 @@ Each release's notes are its section here, taken word for word by the release pi
 operator: what they can now do, what changed that they will notice, what was fixed. See
 [docs/releasing.md](docs/releasing.md).
 
+## 0.5.0
+
+- **The mode list now comes from pdn-soundmodem.** Instead of six hand-picked modes, pdn-lin and
+  pdn-win offer every mode the library marks for an FM radio: the 1200 AFSK family, 3600 QPSK, the
+  FSK and C4FSK modes for a radio's data socket, and the adaptive OFDM-FM station. A
+  pdn-soundmodem update that adds an FM mode puts it in the picker without an app change.
+- **OFDM-FM.** The adaptive OFDM-FM modem runs inside the app: fast data over an ordinary FM radio,
+  with the link's window and retry timer following what the modem measures and the station owning
+  its own channel access. Settings has OFDM-FM's occupied-bandwidth cap (11 kHz for a 12.5 kHz
+  channel, 16 kHz for a 25 kHz channel, 0 for uncapped; 11 kHz by default), and TXTAIL still
+  applies while TXDELAY does not. The station identifies in band, keeps the last identification
+  time across restarts, and tells you to keep the squelch open with the receiver hiss around
+  -24 dBFS rms using the Levels helper.
+- **The band and waterfall fit the mode.** Passbands are measured from the modem, baseband 9600
+  modes draw from DC upward and non-default audio centres move the marks, and the display widens
+  for OFDM-FM and the wide modes instead of assuming 1200 AFSK's 3 kHz window. qpsk3600's
+  description now matches the library's 2.5 kHz recommendation on a 12.5 kHz channel.
+
 ## 0.4.1
 
 - **Fresh libraries and modem stack.** pdn-win moves to packet.net 0.59.0 and pdn-soundmodem 0.128.0, with Avalonia 12.2.2 and System.IO.Ports 10.0.16 alongside. The AX.25 stack carries the last few months of link fixes: dialling, XID negotiation, saved inputs during a connect, disconnect handling and timer behaviour are all steadier, and the modem library brings its accumulated fixes since 0.89.1. No pdn-win feature change.
