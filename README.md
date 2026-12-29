@@ -33,6 +33,8 @@ Raspberry Pi OS it is also in the [packet-net apt repository](https://packet-net
   For OFDM-FM that is the measured signal, each speed and format choice, path reports, key-up
   lead/TXDELAY learning, hiss-floor and receiver-level hints; other modes report their notices and
   diagnostics too.
+- **Listen to RX audio**: a Listen button in the control strip plays the receiver's audio on the
+  computer's default output, muted while transmitting, with a volume slider (never above 0 dB).
 - **Carrier sense source**: audio FM squelch shaping by default, or a Tait TM8100/TM8200 CCDI
   control port for the radio's own DCD events and RSSI meter (port, baud and optional RSSI
   threshold in Settings). The DCD lamp shows `AUDIO` or `RADIO` and the radio's RSSI, with a

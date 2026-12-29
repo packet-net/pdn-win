@@ -71,6 +71,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private int _generation;
     private string? _requestedMode;
     private bool _modeSwitching;
+    private RxAudioMonitor? _rxMonitor;
+    private SoundModemStation? _rxMonitorStation;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLive))]
@@ -165,6 +167,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [ObservableProperty]
     private string _signalText = string.Empty;
 
+    [ObservableProperty]
+    private bool _rxMonitorOn;
+
+    [ObservableProperty]
+    private double _rxMonitorDb;
+
     private string? _lastCarrierState;
 
     [ObservableProperty]
@@ -189,6 +197,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _hardware = hardware;
         Settings = store.Load();
         MyCall = Settings.MyCall;
+        _rxMonitorDb = Settings.Ui.RxMonitorDb;
         Modes = FmModes.All.Select(m => new ModeChoice(m.Mode, m.Description)).ToList();
         _selectedMode = Modes.FirstOrDefault(m => m.Mode == Settings.Modem.Mode) ?? Modes[0];
         if (!string.Equals(_selectedMode.Mode, Settings.Modem.Mode, StringComparison.Ordinal))
@@ -466,6 +475,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Band.Clear();
         station.FrameHeard += frame => OnFrame(frame, generation);
         station.TransmittingChanged += keyed => OnUi(() => Transmitting = keyed);
+        station.TransmittingChanged += keyed => Volatile.Read(ref _rxMonitor)?.SetMuted(keyed);
         station.Notice += notice => OnUi(() => Note(notice));
         UpdateCarrierSense(announce: true);
         if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
@@ -500,6 +510,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public async Task StopAsync()
     {
         _beacon.Configure(new BeaconSettings(false, TimeSpan.FromHours(1), Callsign.Parse("BEACON"), [], string.Empty));
+        StopRxMonitor(note: false);
         Sessions.Online = false;
         SessionManager? sessions = _sessions;
         SoundModemStation? station = _station;
@@ -649,11 +660,104 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Save(Settings with { Interface = Settings.Interface with { RenderLevelDb = Math.Round(value, 1) } });
     }
 
+    partial void OnRxMonitorDbChanged(double value)
+    {
+        double clamped = Math.Clamp(value, -40, 0);
+        if (clamped != value)
+        {
+            RxMonitorDb = clamped;
+            return;
+        }
+
+        Volatile.Read(ref _rxMonitor)?.VolumeDb = clamped;
+        if (Settings.Ui.RxMonitorDb != clamped)
+        {
+            Save(Settings with { Ui = Settings.Ui with { RxMonitorDb = clamped } });
+        }
+    }
+
     [RelayCommand]
     private void OpenSettings() => SettingsRequested?.Invoke();
 
     [RelayCommand]
     private void ShowLevelHelper() => LevelHelperRequested?.Invoke();
+
+    [RelayCommand]
+    private void ToggleRxMonitor()
+    {
+        if (_rxMonitor is not null)
+        {
+            StopRxMonitor(note: true);
+            return;
+        }
+
+        if (_station is not { } station || !IsLive)
+        {
+            Sessions.Console.Note("RX monitor: start the station first");
+            return;
+        }
+
+        if (_hardware is null)
+        {
+            Sessions.Console.Note("RX monitor: audio playback is not available on this platform");
+            return;
+        }
+
+        if (station is not IReceiveAudioFeature audio)
+        {
+            Sessions.Console.Note("RX monitor: this station does not offer receive audio");
+            return;
+        }
+
+        try
+        {
+            var output = _hardware.OpenMonitorOutput(audio.ReceiveAudioRate);
+            var monitor = new RxAudioMonitor(output, audio.ReceiveAudioRate, ex => OnUi(() => OnRxMonitorFault(ex)))
+            {
+                VolumeDb = RxMonitorDb,
+            };
+            monitor.SetMuted(Transmitting);
+            _rxMonitor = monitor;
+            _rxMonitorStation = station;
+            audio.ReceiveAudio += OnStationReceiveAudio;
+            RxMonitorOn = true;
+            Sessions.Console.Note("RX monitor: listening on the default output");
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Sessions.Console.Note("RX monitor: " + ex.Message);
+        }
+    }
+
+    private void OnStationReceiveAudio(ReadOnlyMemory<float> samples) =>
+        Volatile.Read(ref _rxMonitor)?.Write(samples.Span);
+
+    private void OnRxMonitorFault(Exception ex)
+    {
+        StopRxMonitor(note: false);
+        Sessions.Console.Note("RX monitor stopped: " + ex.Message);
+    }
+
+    private void StopRxMonitor(bool note)
+    {
+        RxAudioMonitor? monitor = _rxMonitor;
+        _rxMonitor = null;
+        if (_rxMonitorStation is { } station)
+        {
+            _rxMonitorStation = null;
+            if (station is IReceiveAudioFeature audio)
+            {
+                audio.ReceiveAudio -= OnStationReceiveAudio;
+            }
+        }
+
+        RxMonitorOn = false;
+        monitor?.Dispose();
+        if (note)
+        {
+            Sessions.Console.Note("RX monitor: off");
+        }
+    }
 
     [RelayCommand]
     private Task Restart() => StartAsync();

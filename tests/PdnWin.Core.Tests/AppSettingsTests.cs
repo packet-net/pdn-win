@@ -101,4 +101,12 @@ public class AppSettingsTests
         OnAir.NeedsRestartFor(tait).Should().BeTrue();
         tait.NeedsRestartFor(tait with { CarrierSense = tait.CarrierSense with { TaitBusyAboveDbm = -80 } }).Should().BeTrue();
     }
+
+    [Fact]
+    public void Rx_monitor_volume_defaults_to_minus_12_db_and_never_goes_above_zero()
+    {
+        new AppSettings().Ui.RxMonitorDb.Should().Be(-12);
+        (new AppSettings().Ui with { RxMonitorDb = 6 }).RxMonitorDb.Should().Be(0);
+        (new AppSettings().Ui with { RxMonitorDb = -80 }).RxMonitorDb.Should().Be(-40);
+    }
 }

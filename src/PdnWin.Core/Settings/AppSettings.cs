@@ -228,6 +228,13 @@ public sealed record UiSettings
 
     /// <summary>Spectrum and waterfall span, Hz from 0.</summary>
     public double SpanHz { get; init; } = 3000;
+
+    /// <summary>RX monitor volume, dB (never above 0).</summary>
+    public double RxMonitorDb
+    {
+        get;
+        init => field = Math.Clamp(value, -40, 0);
+    } = -12;
 }
 
 /// <summary>Loads and saves <see cref="AppSettings"/>.</summary>

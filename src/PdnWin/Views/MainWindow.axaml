@@ -173,6 +173,23 @@
                     </Button>
                 </StackPanel>
 
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,22,0">
+                    <TextBlock Text="LISTEN" Classes="caption" Margin="0,0,8,0" />
+                    <Button Command="{Binding ToggleRxMonitorCommand}" Padding="10,3" IsEnabled="{Binding IsLive}"
+                            Classes.accent="{Binding RxMonitorOn}" ToolTip.Tip="Play the received audio on the computer's output"
+                            AutomationProperties.Name="Listen to RX audio">
+                        <Panel>
+                            <TextBlock Text="Listen" IsVisible="{Binding !RxMonitorOn}" />
+                            <TextBlock Text="Stop" IsVisible="{Binding RxMonitorOn}" />
+                        </Panel>
+                    </Button>
+                    <Slider Width="70" Minimum="-40" Maximum="0" Value="{Binding RxMonitorDb}" SmallChange="1" LargeChange="6"
+                            Margin="8,0,0,0" VerticalAlignment="Center" IsEnabled="{Binding RxMonitorOn}"
+                            ToolTip.Tip="Monitor volume, never above 0 dB" />
+                    <TextBlock Text="{Binding RxMonitorDb, Converter={x:Static local:Converters.Db}}" Classes="mono" FontSize="10"
+                               Width="46" Margin="6,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource Muted}" />
+                </StackPanel>
+
                 <Button Content="Beacon now" Command="{Binding SendBeaconNowCommand}" Padding="10,3" IsEnabled="{Binding IsLive}"
                         VerticalAlignment="Center" ToolTip.Tip="Send the beacon text now" />
             </WrapPanel>

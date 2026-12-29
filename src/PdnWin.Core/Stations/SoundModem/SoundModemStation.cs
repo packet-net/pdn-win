@@ -76,7 +76,8 @@ public sealed record SoundModemStationOptions
 /// diagnostics, and is what the operator sees.</para>
 /// </remarks>
 public sealed class SoundModemStation :
-    IStationDevice, ISpectrumFeature, IInputLevelFeature, IModeFeature, ITxTestFeature, IChannelAccessFeature, ICarrierSenseFeature
+    IStationDevice, ISpectrumFeature, IInputLevelFeature, IModeFeature, ITxTestFeature, IChannelAccessFeature,
+    ICarrierSenseFeature, IReceiveAudioFeature
 {
     private const int OfdmFmDspRate = 48000;
 
@@ -120,7 +121,14 @@ public sealed class SoundModemStation :
     private double? _centre;
     private double? _occupiedBandwidthKhz;
     private CancellationTokenSource? _txTest;
+    private volatile bool _keyed;
     private bool _disposed;
+
+    /// <inheritdoc />
+    public int ReceiveAudioRate => _card.Input.SampleRate;
+
+    /// <inheritdoc />
+    public event Action<ReadOnlyMemory<float>>? ReceiveAudio;
 
     /// <summary>Starts a station over <paramref name="card"/>, which it then owns.</summary>
     public SoundModemStation(ISoundCard card, SoundModemStationOptions options, TimeProvider? time = null)
@@ -703,7 +711,11 @@ public sealed class SoundModemStation :
                 FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Received, frame, Describe(quality)));
             channel.FrameTransmittedWithReport += (_, frame, report) =>
                 FrameHeard?.Invoke(new HeardFrame(_time.GetUtcNow(), FrameDirection.Transmitted, frame, Hold: Held(report)));
-            channel.TransmittingChanged += keyed => TransmittingChanged?.Invoke(keyed);
+            channel.TransmittingChanged += keyed =>
+            {
+                _keyed = keyed;
+                TransmittingChanged?.Invoke(keyed);
+            };
             channel.PttFailed += ex => Notice?.Invoke(new StationNotice(NoticeLevel.Error, "PTT failed: " + ex.Message));
             channel.TransmitRejected += (_, _, ex) =>
                 Notice?.Invoke(new StationNotice(NoticeLevel.Warning, "frame not sent: " + ex.Message));
@@ -826,6 +838,18 @@ public sealed class SoundModemStation :
                 }
 
                 ReadOnlySpan<float> raw = block.AsSpan(0, got);
+                if (!_keyed && ReceiveAudio is { } receiveAudio)
+                {
+                    try
+                    {
+                        receiveAudio(new ReadOnlyMemory<float>(block, 0, got));
+                    }
+                    catch (Exception)
+                    {
+                        // A monitoring subscriber's fault must not stop the station's receiver.
+                    }
+                }
+
                 _meter.AddCardSamples(raw);
                 _carrierSense?.Process(raw);
 

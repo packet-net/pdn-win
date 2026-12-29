@@ -1,3 +1,4 @@
+using M0LTE.Radio.Audio;
 using PdnWin.Core.Settings;
 using PdnWin.Core.Stations.SoundModem;
 
@@ -87,4 +88,10 @@ public interface IStationHardware
     /// </summary>
     Task<OpenedInterface?> OpenAsync(
         InterfaceSettings settings, Action<string> note, Action<Exception> faulted, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Opens the machine's default playback device as a mono output for listening to received
+    /// audio. Throws when the platform has no playback layer or the device cannot be opened.
+    /// </summary>
+    IAudioOutput OpenMonitorOutput(int sampleRate);
 }

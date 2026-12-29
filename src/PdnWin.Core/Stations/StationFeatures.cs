@@ -90,6 +90,20 @@ public interface ICarrierSenseFeature
     CarrierSenseStatus CarrierSense { get; }
 }
 
+/// <summary>A device whose received audio can be tapped for local listening.</summary>
+public interface IReceiveAudioFeature
+{
+    /// <summary>The sample rate of the blocks <see cref="ReceiveAudio"/> carries.</summary>
+    int ReceiveAudioRate { get; }
+
+    /// <summary>
+    /// Raw receiver audio at the card's rate, raised on the receive thread once per block, silent
+    /// while the station is transmitting. The memory is only valid during the call; copy it to
+    /// keep it, and return promptly.
+    /// </summary>
+    event Action<ReadOnlyMemory<float>>? ReceiveAudio;
+}
+
 /// <summary>A device that can transmit a test tone for setting transmit level.</summary>
 public interface ITxTestFeature
 {

@@ -1,4 +1,5 @@
 using System.IO.Ports;
+using M0LTE.Radio.Audio;
 using Packet.SoundModem.Windows;
 using PdnWin.Core.Settings;
 using PdnWin.Hosting;
@@ -94,6 +95,10 @@ public sealed class WindowsStationHardware : IStationHardware
             throw;
         }
     }
+
+    /// <inheritdoc />
+    public IAudioOutput OpenMonitorOutput(int sampleRate) =>
+        new WasapiAudioOutput(null, sampleRate, TimeSpan.FromMilliseconds(250));
 
     private static List<string> ApplyHygiene(InterfaceSettings settings, Action<string> note)
     {

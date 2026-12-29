@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.LogicalTree;
 using Avalonia.VisualTree;
+using M0LTE.Radio.Audio;
 using PdnWin.App;
 using PdnWin.App.Controls;
 using PdnWin.App.Views;
@@ -93,6 +94,36 @@ public sealed class WindowTests(Ui ui) : IDisposable
         {
             await model.DisposeAsync();
             window.Close();
+        }
+    });
+
+    [Fact]
+    public Task Listening_to_rx_audio_plays_the_receiver_and_stops_cleanly() => ui.Run(async () =>
+    {
+        var output = new CapturingOutput(48000);
+        var hardware = new MonitorHardware(output);
+        var model = new MainViewModel(Store(new AppSettings { MyCall = "M0LTE" }), new AvaloniaUiThread(), hardware) { Simulate = true };
+        await model.StartAsync();
+        try
+        {
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeTrue();
+            for (int i = 0; i < 40 && output.Samples == 0; i++)
+            {
+                await Task.Delay(50);
+                Ui.Settle();
+            }
+
+            output.Samples.Should().BeGreaterThan(0, "received audio reaches the monitor output");
+
+            model.ToggleRxMonitorCommand.Execute(null);
+            model.RxMonitorOn.Should().BeFalse();
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: listening", StringComparison.Ordinal));
+            model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: off", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await model.DisposeAsync();
         }
     });
 
@@ -480,6 +511,43 @@ public sealed class WindowTests(Ui ui) : IDisposable
             Opens++;
             await Gate.Task;
             return null;
+        }
+
+        public IAudioOutput OpenMonitorOutput(int sampleRate) => throw new NotSupportedException();
+    }
+
+    private sealed class MonitorHardware(IAudioOutput output) : IStationHardware
+    {
+        public event Action? DevicesChanged { add { } remove { } }
+
+        public Task<DiscoveryResult> DiscoverAsync(InterfaceSettings current, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DiscoveryResult([], null, string.Empty, []));
+
+        public InterfaceSettings Suggest(InterfaceOption option, InterfaceSettings previous) => previous;
+
+        public Task<OpenedInterface?> OpenAsync(
+            InterfaceSettings settings, Action<string> note, Action<Exception> faulted, CancellationToken cancellationToken = default) =>
+            Task.FromResult<OpenedInterface?>(null);
+
+        public IAudioOutput OpenMonitorOutput(int sampleRate) => output;
+    }
+
+    private sealed class CapturingOutput(int sampleRate) : IAudioOutput, IDisposable
+    {
+        private long _samples;
+
+        public int SampleRate { get; } = sampleRate;
+
+        public long Samples => Interlocked.Read(ref _samples);
+
+        public void Write(ReadOnlySpan<float> samples) => Interlocked.Add(ref _samples, samples.Length);
+
+        public void Drain()
+        {
+        }
+
+        public void Dispose()
+        {
         }
     }
 
