@@ -71,8 +71,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private int _generation;
     private string? _requestedMode;
     private bool _modeSwitching;
+    private static readonly TimeSpan RxMonitorCloseGrace = TimeSpan.FromSeconds(5);
     private RxAudioMonitor? _rxMonitor;
     private RxAudioMonitor? _closingRxMonitor;
+    private DateTime _closingRxMonitorSince;
     private SoundModemStation? _rxMonitorStation;
 
     [ObservableProperty]
@@ -494,6 +496,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             await station.WhenNoticesDeliveredAsync().WaitAsync(TimeSpan.FromSeconds(1));
+            var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ui.Post(() => drained.TrySetResult());
+            await drained.Task.WaitAsync(TimeSpan.FromSeconds(1));
         }
         catch (TimeoutException)
         {
@@ -534,6 +539,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _generation++;
         _beacon.Configure(new BeaconSettings(false, TimeSpan.FromHours(1), Callsign.Parse("BEACON"), [], string.Empty));
         StopRxMonitor(note: false);
+        _closingRxMonitor = null;
         Sessions.Online = false;
         SessionManager? sessions = _sessions;
         SoundModemStation? station = _station;
@@ -714,17 +720,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        if (_closingRxMonitor is { } closing)
-        {
-            if (!closing.Closed.IsCompleted)
-            {
-                Sessions.Console.Note("RX monitor: the previous output is still closing");
-                return;
-            }
-
-            _closingRxMonitor = null;
-        }
-
         if (_station is not { } station || !IsLive)
         {
             Sessions.Console.Note("RX monitor: start the station first");
@@ -741,6 +736,24 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             Sessions.Console.Note("RX monitor: this station does not offer receive audio");
             return;
+        }
+
+        if (_closingRxMonitor is { } closing)
+        {
+            if (closing.Closed.IsCompleted)
+            {
+                _closingRxMonitor = null;
+            }
+            else if (DateTime.UtcNow - _closingRxMonitorSince < RxMonitorCloseGrace)
+            {
+                Sessions.Console.Note("RX monitor: the previous output is still closing");
+                return;
+            }
+            else
+            {
+                _closingRxMonitor = null;
+                Sessions.Console.Note("RX monitor: the previous output did not close; opening a new one");
+            }
         }
 
         try
@@ -807,6 +820,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (monitor is not null && !monitor.Closed.IsCompleted)
         {
             _closingRxMonitor = monitor;
+            _closingRxMonitorSince = DateTime.UtcNow;
         }
 
         if (note)

@@ -157,6 +157,39 @@ public class OfdmFmOptionTests
     }
 
     [Fact]
+    public async Task Waiting_for_notices_includes_one_that_is_being_delivered()
+    {
+        using var toRadio = new AudioWire(48000);
+        using var fromRadio = new AudioWire(48000);
+        var card = new WiredSoundCard("inflight", fromRadio, toRadio);
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        await using var station = new SoundModemStation(card, new SoundModemStationOptions
+        {
+            Mode = "afsk1200",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        });
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        station.Notice += _ =>
+        {
+            entered.Set();
+            release.Wait();
+        };
+
+        entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).Should().BeTrue();
+        Task drained = station.WhenNoticesDeliveredAsync();
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        drained.IsCompleted.Should().BeFalse("the subscriber is still inside the notice delivery");
+
+        release.Set();
+        await drained.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task A_quiet_input_in_ofdm_fm_warns_that_carrier_sense_needs_hiss()
     {
         using var toRadio = new AudioWire(48000);

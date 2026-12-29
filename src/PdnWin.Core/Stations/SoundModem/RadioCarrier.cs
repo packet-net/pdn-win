@@ -79,9 +79,11 @@ internal sealed record RadioCarrierTiming
 /// and RSSI from the radio rather than an inference from the receiver's audio. Fails open on
 /// every failure: a port that will not open, a radio whose PROGRESS messages are refused or lost,
 /// a faulted link, or a control port taken out of command mode leaves <see cref="RadioBusy"/> null
-/// and the station on the audio detector. A DCD value is believed only after a report received
-/// since PROGRESS was last enabled (a power cycle can lose progress and leave the driver holding
-/// a stale clear); an RSSI threshold's clear is also trusted from a freshly read RSSI below it.
+/// and the station on the audio detector. A DCD report is believed only while the link has been
+/// continuously healthy: enabling PROGRESS, a driver fault or recovery, or a failed transaction
+/// (timeout) clears the old value until the radio's next report, while the routine PROGRESS
+/// re-assert keeps a fresh verdict. An RSSI threshold's clear is also trusted from a freshly read
+/// RSSI below it.
 /// </summary>
 internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAsyncDisposable
 {
@@ -208,9 +210,9 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
     public bool Opened => _radio is not null;
 
-    /// <summary>The radio as a carrier indication for OFDM-FM: busy is asserted from the radio,
-    /// clear only when freshly confirmed (an RSSI threshold below its setting), otherwise no
-    /// indication so the station uses its own receiver-audio detector.</summary>
+    /// <summary>The radio as a carrier indication for OFDM-FM, without the audio fallback: the
+    /// radio's own verdict, or null when it has no fresh opinion (then the station's own
+    /// receiver-audio detector decides).</summary>
     public IChannelBusySource RadioOnly { get; }
 
     /// <summary>The radio's own answer, or null when it has none: no report yet, PROGRESS refused or
@@ -571,13 +573,6 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
                 if (now >= nextProgress)
                 {
-                    lock (_gate)
-                    {
-                        // PROGRESS is per-session: from here until the radio's next report, an old
-                        // DCD value in the driver may be a stale clear from before a reset.
-                        _dcdFresh = false;
-                    }
-
                     try
                     {
                         await radio.SetProgressMessagesAsync(true, token).ConfigureAwait(false);
@@ -718,11 +713,17 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         catch (Exception e)
         {
             bool first;
+            bool outage = IsOutage(e);
             lock (_gate)
             {
                 _rssiFailures++;
                 _rssiKnown = false;
                 _rssiError = e.Message;
+                if (outage)
+                {
+                    _dcdFresh = false;
+                }
+
                 first = !_rssiNoticeSent;
                 _rssiNoticeSent = true;
             }
@@ -740,6 +741,9 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
     {
         public bool? Busy => owner.RadioBusy;
     }
+
+    private static bool IsOutage(Exception e) =>
+        e is TimeoutException or IOException || e.InnerException is TimeoutException or IOException;
 
     private async Task DelayAsync(TimeSpan delay, CancellationToken token)
     {

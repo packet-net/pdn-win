@@ -130,28 +130,54 @@ public class RadioCarrierTests
     }
 
     [Fact]
-    public async Task A_progress_recheck_makes_the_old_dcd_clear_unknown_until_a_fresh_report()
+    public async Task A_routine_progress_recheck_keeps_the_fresh_dcd_verdict()
     {
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
         var timing = FastTiming() with
         {
             RssiDisplayPoll = TimeSpan.FromMilliseconds(10),
-            ProgressRecheck = TimeSpan.FromMilliseconds(200),
+            ProgressRecheck = TimeSpan.FromMilliseconds(40),
         };
         await using RadioCarrier carrier = RadioCarrier.OpenForTest(
             Tait, _ => { }, audio, _ => radio, timing);
 
         await WaitUntilAsync(() => radio.ProgressCalls > 0, "progress enabled");
         radio.SetBusy(false);
-        carrier.RadioBusy.Should().BeFalse("a fresh report is believed");
-        carrier.Busy.Should().BeFalse("the radio clear overrules audio");
+        int progressAtReport = radio.ProgressCalls;
+        await WaitUntilAsync(() => radio.ProgressCalls >= progressAtReport + 2, "two routine rechecks ran");
+        carrier.RadioBusy.Should().BeFalse("a routine PROGRESS re-assert does not discard a fresh report");
+        carrier.Busy.Should().BeFalse("the radio clear still overrules audio");
+    }
 
-        await WaitUntilAsync(() => carrier.RadioBusy is null, "the periodic recheck invalidates the old clear");
-        carrier.Busy.Should().BeTrue("the audio detector decides until a fresh report");
+    [Fact]
+    public async Task An_rssi_timeout_invalidates_the_dcd_verdict_until_a_fresh_report()
+    {
+        var audio = new AudioFallback { Busy = true };
+        var radio = new FakeRadio();
+        bool timingOut = false;
+        radio.OnRssi = _ => timingOut
+            ? ValueTask.FromException<float>(new TimeoutException("no reply"))
+            : ValueTask.FromResult(-90f);
+        var timing = FastTiming() with { ProgressRecheck = TimeSpan.FromSeconds(30) };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, timing);
+
+        await WaitUntilAsync(() => radio.ProgressCalls > 0, "progress enabled");
+        radio.SetBusy(false);
+        carrier.RadioBusy.Should().BeFalse();
+        carrier.Busy.Should().BeFalse();
+
+        timingOut = true;
+        await WaitUntilAsync(() => carrier.RadioBusy is null, "a timed-out transaction clears the old DCD verdict");
+        carrier.Busy.Should().BeTrue("the audio detector decides while the radio is not answering");
+
+        timingOut = false;
+        await WaitUntilAsync(() => carrier.Problem is null, "the RSSI poll recovers");
+        carrier.RadioBusy.Should().BeNull("the old clear is not trusted again until a fresh report");
 
         radio.SetBusy(false);
-        carrier.RadioBusy.Should().BeFalse("the next report is believed again");
+        carrier.RadioBusy.Should().BeFalse("a fresh report is believed");
         carrier.Busy.Should().BeFalse();
     }
 
@@ -275,7 +301,7 @@ public class RadioCarrierTests
     {
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
-        Exception? rssiError = new TimeoutException("RSSI unsupported");
+        Exception? rssiError = new InvalidOperationException("RSSI unsupported");
         radio.OnRssi = _ => rssiError is null
             ? ValueTask.FromResult(-90f)
             : ValueTask.FromException<float>(rssiError);

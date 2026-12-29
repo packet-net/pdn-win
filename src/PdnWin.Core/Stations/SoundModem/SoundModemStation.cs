@@ -121,6 +121,7 @@ public sealed class SoundModemStation :
     private Action<StationNotice>? _notice;
     private Thread? _noticeThread;
     private bool _noticeStopped;
+    private bool _noticeInFlight;
     private int _noticeDropped;
 
     // Carrier sense from the shape of the receiver's audio, fed at the card's rate. See Build.
@@ -300,7 +301,7 @@ public sealed class SoundModemStation :
 
                 bool first = _notice is null;
                 _notice += value;
-                if (first && _noticeDropped > 0)
+                if (first && _noticeDropped > 0 && _notices.Count < MaxQueuedNotices)
                 {
                     _notices.Enqueue(DroppedSummary(_noticeDropped));
                     _noticeDropped = 0;
@@ -319,10 +320,6 @@ public sealed class SoundModemStation :
             lock (_noticeGate)
             {
                 _notice -= value;
-                if (_notice is null)
-                {
-                    CompleteNoticeWaitersLocked();
-                }
             }
         }
     }
@@ -697,6 +694,7 @@ public sealed class SoundModemStation :
 
                 handler = _notice;
                 notice = _notices.Dequeue();
+                _noticeInFlight = true;
             }
 
             if (handler is not null)
@@ -706,6 +704,13 @@ public sealed class SoundModemStation :
 
             lock (_noticeGate)
             {
+                _noticeInFlight = false;
+                if (_notices.Count == 0 && _noticeDropped > 0 && _notice is not null)
+                {
+                    _notices.Enqueue(DroppedSummary(_noticeDropped));
+                    _noticeDropped = 0;
+                }
+
                 if (_notices.Count == 0)
                 {
                     CompleteNoticeWaitersLocked();
@@ -721,7 +726,7 @@ public sealed class SoundModemStation :
     {
         lock (_noticeGate)
         {
-            if (_noticeStopped || _notice is null || _notices.Count == 0)
+            if (_noticeStopped || _notice is null || (_notices.Count == 0 && !_noticeInFlight))
             {
                 return Task.CompletedTask;
             }
