@@ -795,11 +795,12 @@ public sealed class SoundModemStation :
                     {
                         // Wait for three readings and only latch once a subscriber is present, so
                         // a notice handler attached after construction cannot miss the one warning.
+                        Action<StationNotice>? notice = Notice;
                         if (Interlocked.Increment(ref _ofdmLowLevelRun) >= 3
-                            && Notice is not null
+                            && notice is not null
                             && Interlocked.CompareExchange(ref _ofdmLowLevelNoticed, 1, 0) == 0)
                         {
-                            Notice.Invoke(new StationNotice(NoticeLevel.Warning, string.Create(
+                            notice(new StationNotice(NoticeLevel.Warning, string.Create(
                                 System.Globalization.CultureInfo.InvariantCulture,
                                 $"ofdm-fm: input is quiet ({level.RmsDbFs:0} dBFS rms): open the squelch and set the receiver hiss around -24 dBFS rms with the Levels helper, or carrier sense may not clear")));
                         }
