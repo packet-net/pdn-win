@@ -539,7 +539,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _generation++;
         _beacon.Configure(new BeaconSettings(false, TimeSpan.FromHours(1), Callsign.Parse("BEACON"), [], string.Empty));
         StopRxMonitor(note: false);
-        _closingRxMonitor = null;
         Sessions.Online = false;
         SessionManager? sessions = _sessions;
         SoundModemStation? station = _station;

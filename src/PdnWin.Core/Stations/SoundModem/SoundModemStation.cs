@@ -320,6 +320,12 @@ public sealed class SoundModemStation :
             lock (_noticeGate)
             {
                 _notice -= value;
+                if (_notice is null)
+                {
+                    // Delivery is paused with no subscriber; let a waiter finish instead of
+                    // waiting for a subscriber that may never come.
+                    CompleteNoticeWaitersLocked();
+                }
             }
         }
     }

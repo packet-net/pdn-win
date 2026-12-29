@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Packet.Radio;
 using Packet.Radio.Tait;
+using Packet.Radio.Tait.Ccdi;
 using Packet.SoundModem.CarrierSense;
 using PdnWin.Core.Settings;
 using PdnWin.Core.Stations;
@@ -182,6 +183,32 @@ public class RadioCarrierTests
     }
 
     [Fact]
+    public async Task A_radio_restart_notice_invalidates_the_dcd_until_a_fresh_report()
+    {
+        var audio = new AudioFallback { Busy = true };
+        var radio = new FakeRadio();
+        var timing = FastTiming() with { ProgressRecheck = TimeSpan.FromSeconds(30) };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, timing);
+
+        await WaitUntilAsync(() => radio.ProgressCalls > 0, "progress enabled");
+        radio.SetBusy(false);
+        carrier.RadioBusy.Should().BeFalse();
+        carrier.Busy.Should().BeFalse();
+        int progressBefore = radio.ProgressCalls;
+
+        radio.Restart();
+        await WaitUntilAsync(
+            () => carrier.RadioBusy is null && radio.ProgressCalls > progressBefore,
+            "a restarted radio loses its old DCD verdict and gets PROGRESS enabled again");
+        carrier.Busy.Should().BeTrue("the audio detector decides until a fresh report");
+
+        radio.SetBusy(false);
+        carrier.RadioBusy.Should().BeFalse("a fresh report after the restart is believed");
+        carrier.Busy.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task A_control_port_out_of_command_mode_falls_open_until_it_returns()
     {
         var audio = new AudioFallback { Busy = true };
@@ -301,7 +328,7 @@ public class RadioCarrierTests
     {
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
-        Exception? rssiError = new InvalidOperationException("RSSI unsupported");
+        Exception? rssiError = new TaitCcdiException("q0450645C", new CcdiErrorMessage('0', 0x01));
         radio.OnRssi = _ => rssiError is null
             ? ValueTask.FromResult(-90f)
             : ValueTask.FromException<float>(rssiError);
@@ -329,6 +356,34 @@ public class RadioCarrierTests
 
         rssiError = null;
         await WaitUntilAsync(() => carrier.Problem is null, "the RSSI poll recovers");
+    }
+
+    [Fact]
+    public async Task A_radio_error_reply_during_boot_invalidates_the_dcd_like_a_timeout()
+    {
+        var audio = new AudioFallback { Busy = true };
+        var radio = new FakeRadio();
+        Exception? rssiError = null;
+        radio.OnRssi = _ => rssiError is null
+            ? ValueTask.FromResult(-90f)
+            : ValueTask.FromException<float>(rssiError);
+        var timing = FastTiming() with { ProgressRecheck = TimeSpan.FromSeconds(30) };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, timing);
+
+        await WaitUntilAsync(() => radio.ProgressCalls > 0, "progress enabled");
+        radio.SetBusy(false);
+        carrier.RadioBusy.Should().BeFalse();
+
+        rssiError = new TaitCcdiException("q0450645C", new CcdiErrorMessage('1', 0x02));
+        await WaitUntilAsync(() => carrier.RadioBusy is null, "a system error clears the old DCD verdict");
+        carrier.Busy.Should().BeTrue("the audio detector decides while the radio is not answering properly");
+
+        rssiError = null;
+        await WaitUntilAsync(() => carrier.Problem is null, "the RSSI poll recovers");
+        carrier.RadioBusy.Should().BeNull("the old clear is not trusted again until a fresh report");
+        radio.SetBusy(false);
+        carrier.RadioBusy.Should().BeFalse();
     }
 
     [Fact]
@@ -464,6 +519,11 @@ public class RadioCarrierTests
         public Func<CancellationToken, ValueTask<float>>? OnRssi { get; set; }
 
         public event EventHandler<CarrierSenseChange>? CarrierSenseChanged;
+
+        public event EventHandler<CcdiProgressMessage>? ProgressReceived;
+
+        public void Restart() =>
+            ProgressReceived?.Invoke(this, new CcdiProgressMessage(CcdiProgressType.RadioRestarted, string.Empty));
 
         public void SetBusy(bool? busy)
         {
