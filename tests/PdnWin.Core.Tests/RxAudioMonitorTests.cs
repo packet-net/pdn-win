@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using M0LTE.Radio.Audio;
 using PdnWin.Core.Stations;
 
@@ -6,6 +7,41 @@ namespace PdnWin.Core.Tests;
 
 public class RxAudioMonitorTests
 {
+    [Fact]
+    public async Task A_failing_output_disposes_and_a_throwing_fault_handler_does_not_escape_the_writer_thread()
+    {
+        var output = new ThrowingOutput(48000);
+        var faulted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var monitor = new RxAudioMonitor(output, 48000, _ =>
+        {
+            faulted.TrySetResult();
+            throw new InvalidOperationException("the UI has gone");
+        });
+        monitor.Write(new float[960]);
+
+        await faulted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await output.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        monitor.Dispose();
+    }
+
+    [Fact]
+    public async Task Disposing_does_not_close_the_output_while_a_write_is_blocked()
+    {
+        var output = new BlockingOutput(48000);
+        var monitor = new RxAudioMonitor(output, 48000);
+        monitor.Write(new float[960]);
+        await output.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        var watch = Stopwatch.StartNew();
+        monitor.Dispose();
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(250), "disposing must not block the UI thread");
+        output.Disposed.Task.IsCompleted.Should().BeFalse("the writer still owns the output until its write returns");
+
+        output.Release.TrySetResult();
+        await output.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        output.DisposedDuringWrite.Should().BeFalse("the output was closed only after the blocking write returned");
+    }
+
     [Fact]
     public async Task Received_audio_reaches_the_output_scaled_and_muted_when_transmitting()
     {
@@ -37,6 +73,59 @@ public class RxAudioMonitorTests
         }
 
         output.Written.Count.Should().BeGreaterThan(before);
+    }
+
+    private sealed class ThrowingOutput(int sampleRate) : IAudioOutput, IDisposable
+    {
+        public int SampleRate { get; } = sampleRate;
+
+        public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Write(ReadOnlySpan<float> samples) => throw new IOException("the device went away");
+
+        public void Drain()
+        {
+        }
+
+        public void Dispose() => Disposed.TrySetResult();
+    }
+
+    private sealed class BlockingOutput(int sampleRate) : IAudioOutput, IDisposable
+    {
+        private int _inWrite;
+        private int _disposedDuringWrite;
+
+        public int SampleRate { get; } = sampleRate;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool DisposedDuringWrite => Volatile.Read(ref _disposedDuringWrite) != 0;
+
+        public void Write(ReadOnlySpan<float> samples)
+        {
+            Interlocked.Exchange(ref _inWrite, 1);
+            Entered.TrySetResult();
+            Release.Task.GetAwaiter().GetResult();
+            Interlocked.Exchange(ref _inWrite, 0);
+        }
+
+        public void Drain()
+        {
+        }
+
+        public void Dispose()
+        {
+            if (Volatile.Read(ref _inWrite) != 0)
+            {
+                Volatile.Write(ref _disposedDuringWrite, 1);
+            }
+
+            Disposed.TrySetResult();
+        }
     }
 
     private sealed class CollectingOutput(int sampleRate) : IAudioOutput, IDisposable

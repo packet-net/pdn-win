@@ -18,7 +18,7 @@ public class RadioCarrierTests
     };
 
     [Fact]
-    public async Task Before_the_radio_reports_the_audio_detector_decides_until_dcd_is_known()
+    public async Task Before_the_radio_reports_and_with_a_dcd_clear_the_audio_detector_decides()
     {
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
@@ -28,11 +28,21 @@ public class RadioCarrierTests
         await WaitUntilAsync(() => radio.ProgressCalls > 0, "the progress enable was sent");
         carrier.RadioBusy.Should().BeNull("the radio has not reported a carrier state yet");
         carrier.Busy.Should().BeTrue("the audio detector is still deciding");
+        carrier.RadioOnly.Busy.Should().BeNull("no radio indication is given to OFDM-FM yet");
         carrier.Problem.Should().BeNull();
 
         radio.SetBusy(false);
         carrier.RadioBusy.Should().BeFalse();
-        carrier.Busy.Should().BeFalse("the radio's clear overrules the audio detector");
+        carrier.Busy.Should().BeTrue("a DCD clear does not overrule the audio detector");
+        carrier.RadioOnly.Busy.Should().BeNull("a DCD clear is not trusted as a radio clear for OFDM-FM");
+
+        radio.SetBusy(true);
+        carrier.RadioOnly.Busy.Should().BeTrue("a DCD busy is a radio assertion");
+        carrier.Busy.Should().BeTrue();
+
+        audio.Busy = false;
+        radio.SetBusy(false);
+        carrier.Busy.Should().BeFalse("with the audio detector also clear the channel is clear");
     }
 
     [Fact]
@@ -58,6 +68,7 @@ public class RadioCarrierTests
 
         radio.SetBusy(false);
         refuse = false;
+        audio.Busy = false;
         await WaitUntilAsync(
             () => carrier.Problem is null && carrier.RadioBusy == false,
             "PROGRESS is retried and the radio takes over");
@@ -78,8 +89,9 @@ public class RadioCarrierTests
             ProbeRetry = TimeSpan.FromMilliseconds(20),
             FaultPoll = TimeSpan.FromMilliseconds(10),
         };
+        var notices = new ConcurrentQueue<string>();
         await using RadioCarrier carrier = RadioCarrier.OpenForTest(
-            Tait, _ => { }, audio, _ => radio, timing);
+            Tait, notices.Enqueue, audio, _ => radio, timing);
 
         await WaitUntilAsync(() => carrier.RadioBusy == false, "progress on and DCD clear");
         int progressBefore = radio.ProgressCalls;
@@ -94,12 +106,68 @@ public class RadioCarrierTests
         await Task.Delay(100, TestContext.Current.CancellationToken);
         radio.RssiCalls.Should().Be(rssiAtFault, "all polling pauses while faulted so the driver watchdog can heal the link");
 
+        audio.Busy = false;
         radio.ConnectionState = TaitConnectionState.Healthy;
         await WaitUntilAsync(
             () => carrier.Problem is null && carrier.Busy == false,
             "the healed link enables PROGRESS again and the radio decides");
         radio.ProgressCalls.Should().BeGreaterThan(progressBefore, "PROGRESS is enabled again after recovery");
         carrier.RadioBusy.Should().BeFalse();
+        notices.Should().Contain(n => n.Contains("radio is answering, PROGRESS messages on", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Periodic_progress_checks_turn_progress_on_again_without_a_fault()
+    {
+        var audio = new AudioFallback { Busy = false };
+        var radio = new FakeRadio();
+        radio.SetBusy(false);
+        var timing = FastTiming() with { ProgressRecheck = TimeSpan.FromMilliseconds(30) };
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, timing);
+
+        await WaitUntilAsync(() => radio.ProgressCalls >= 3, "the periodic recheck re-enables PROGRESS while healthy");
+        radio.ConnectionState.Should().Be(TaitConnectionState.Healthy);
+        carrier.RadioBusy.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_control_port_out_of_command_mode_falls_open_until_it_returns()
+    {
+        var audio = new AudioFallback { Busy = true };
+        var radio = new FakeRadio();
+        radio.SetBusy(true);
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, FastTiming());
+
+        await WaitUntilAsync(() => carrier.RadioBusy == true, "DCD busy from the radio");
+        radio.Mode = TaitProtocolMode.Ccr;
+        carrier.RadioBusy.Should().BeNull();
+        carrier.Busy.Should().BeTrue("audio decides while the control port is out of command mode");
+        carrier.Problem.Should().Contain("not in command mode");
+        carrier.RadioOnly.Busy.Should().BeNull();
+
+        radio.Mode = TaitProtocolMode.Command;
+        carrier.RadioBusy.Should().BeTrue();
+        carrier.Problem.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task OFDM_FM_is_given_only_the_radios_own_busy_assertion_not_the_audio_fallback()
+    {
+        var audio = new AudioFallback { Busy = true };
+        var radio = new FakeRadio();
+        radio.SetBusy(false);
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, FastTiming());
+        await WaitUntilAsync(() => carrier.RadioBusy == false, "the radio has reported clear");
+
+        IChannelBusySource? ofdm = SoundModemStation.CarrierSourceFor(ofdmFm: true, carrier, audio);
+        IChannelBusySource? other = SoundModemStation.CarrierSourceFor(ofdmFm: false, carrier, audio);
+        ofdm.Should().BeSameAs(carrier.RadioOnly);
+        ofdm!.Busy.Should().BeNull("the audio fallback must not reach OFDM-FM as a radio indication");
+        other.Should().BeSameAs(carrier);
+        other!.Busy.Should().BeTrue("non-OFDM modes keep the composite audio fallback");
     }
 
     [Fact]
@@ -117,6 +185,7 @@ public class RadioCarrierTests
 
         var audio = new AudioFallback { Busy = true };
         var radio = new FakeRadio();
+        radio.SetBusy(false);
         float rssi = -60f;
         Exception? rssiError = null;
         radio.OnRssi = _ => rssiError is null
@@ -127,9 +196,8 @@ public class RadioCarrierTests
         {
             RssiThresholdPoll = TimeSpan.FromMilliseconds(10),
             RssiDisplayPoll = TimeSpan.FromMilliseconds(10),
-            ProgressRecheck = TimeSpan.FromMilliseconds(80),
+            ProgressRecheck = TimeSpan.FromSeconds(30),
             ProbeRetry = TimeSpan.FromMilliseconds(20),
-            FailuresBeforeUnknown = 2,
         };
         await using RadioCarrier carrier = RadioCarrier.OpenForTest(
             settings, _ => { }, audio, _ => radio, timing);
@@ -144,22 +212,62 @@ public class RadioCarrierTests
         await WaitUntilAsync(() => radio.RssiCalls >= polls + 2, "threshold polling keeps pace with short bursts");
         rssi = -90f;
         await WaitUntilAsync(() => carrier.RadioBusy == false, "RSSI below the threshold is clear");
+        carrier.RadioOnly.Busy.Should().BeFalse("a freshly polled RSSI below the threshold confirms clear");
 
         radio.SetBusy(true);
         carrier.RadioBusy.Should().BeTrue("DCD busy still holds when RSSI is clear");
         radio.SetBusy(null);
 
+        int progressBefore = radio.ProgressCalls;
         rssiError = new TimeoutException("silent radio");
         await WaitUntilAsync(
-            () => carrier.Problem?.Contains("RSSI reads failing", StringComparison.Ordinal) == true && carrier.LinkDown,
+            () => carrier.Problem?.Contains("RSSI reads failing", StringComparison.Ordinal) == true,
             "an RSSI read failure is shown as a source problem");
+        carrier.LinkDown.Should().BeFalse("a failed RSSI poll alone is not a faulted control link");
         await WaitUntilAsync(() => carrier.Busy == true, "an unknown radio falls open to audio");
+        radio.SetBusy(true);
+        carrier.RadioBusy.Should().BeTrue("DCD busy still asserts while RSSI reads fail");
+        radio.SetBusy(null);
 
         rssiError = null;
         rssi = -70f;
         await WaitUntilAsync(
             () => carrier.Problem is null && carrier.RadioBusy == true,
             "RSSI polls recover and the threshold asserts busy again");
+        await WaitUntilAsync(
+            () => radio.ProgressCalls > progressBefore,
+            "a successful RSSI poll after failures rechecks PROGRESS without waiting for the periodic recheck");
+    }
+
+    [Fact]
+    public async Task In_dcd_only_mode_rssi_display_failures_keep_dcd_working_and_never_mark_the_link_down()
+    {
+        var audio = new AudioFallback { Busy = false };
+        var radio = new FakeRadio();
+        radio.SetBusy(false);
+        Exception? rssiError = new TimeoutException("RSSI unsupported");
+        radio.OnRssi = _ => rssiError is null
+            ? ValueTask.FromResult(-90f)
+            : ValueTask.FromException<float>(rssiError);
+        await using RadioCarrier carrier = RadioCarrier.OpenForTest(
+            Tait, _ => { }, audio, _ => radio, FastTiming());
+
+        await WaitUntilAsync(
+            () => carrier.Problem?.Contains("RSSI reads failing", StringComparison.Ordinal) == true,
+            "the failed RSSI display poll is reported");
+        carrier.LinkDown.Should().BeFalse("DCD is still working");
+        carrier.RadioBusy.Should().BeFalse();
+
+        radio.SetBusy(true);
+        carrier.RadioBusy.Should().BeTrue("DCD busy is still authoritative while RSSI display polls fail");
+        carrier.Busy.Should().BeTrue();
+
+        radio.SetBusy(false);
+        audio.Busy = true;
+        carrier.Busy.Should().BeTrue("a DCD clear does not overrule an audio detector that still hears a carrier");
+
+        rssiError = null;
+        await WaitUntilAsync(() => carrier.Problem is null, "the RSSI poll recovers");
     }
 
     [Fact]

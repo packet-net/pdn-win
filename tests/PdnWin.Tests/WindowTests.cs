@@ -119,6 +119,13 @@ public sealed class WindowTests(Ui ui) : IDisposable
 
             model.ToggleRxMonitorCommand.Execute(null);
             model.RxMonitorOn.Should().BeFalse();
+            for (int i = 0; i < 40 && !output.Disposed; i++)
+            {
+                await Task.Delay(10);
+                Ui.Settle();
+            }
+
+            output.Disposed.Should().BeTrue("stopping the monitor closes its playback output");
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: listening", StringComparison.Ordinal));
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: off", StringComparison.Ordinal));
         }
@@ -314,7 +321,7 @@ public sealed class WindowTests(Ui ui) : IDisposable
         try
         {
             model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("carrier sense:", StringComparison.Ordinal));
-            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSourceLabel.Should().Be("NONE");
             await Task.Delay(250);
             Ui.Settle();
             model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal),
@@ -329,7 +336,7 @@ public sealed class WindowTests(Ui ui) : IDisposable
 
             await model.StopAsync();
             Ui.Settle();
-            model.CarrierSourceLabel.Should().Be("AUDIO");
+            model.CarrierSourceLabel.Should().Be("NONE");
             model.CarrierSenseDetail.Should().Be("Carrier sense: none");
             model.Sessions.Console.Lines.Should().NotContain(l => l.Text.Contains("no station", StringComparison.Ordinal));
         }
@@ -591,10 +598,13 @@ public sealed class WindowTests(Ui ui) : IDisposable
     private sealed class CapturingOutput(int sampleRate) : IAudioOutput, IDisposable
     {
         private long _samples;
+        private volatile bool _disposed;
 
         public int SampleRate { get; } = sampleRate;
 
         public long Samples => Interlocked.Read(ref _samples);
+
+        public bool Disposed => _disposed;
 
         public void Write(ReadOnlySpan<float> samples) => Interlocked.Add(ref _samples, samples.Length);
 
@@ -602,9 +612,7 @@ public sealed class WindowTests(Ui ui) : IDisposable
         {
         }
 
-        public void Dispose()
-        {
-        }
+        public void Dispose() => _disposed = true;
     }
 
     private SettingsStore Store(AppSettings settings)

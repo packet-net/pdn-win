@@ -159,7 +159,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string _lastNotice = string.Empty;
 
     [ObservableProperty]
-    private string _carrierSourceLabel = "AUDIO";
+    private string _carrierSourceLabel = "NONE";
 
     [ObservableProperty]
     private string _carrierSenseDetail = "Carrier sense: none";
@@ -562,7 +562,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         LevelsAvailable = false;
         Transmitting = false;
         ChannelBusy = false;
-        CarrierSourceLabel = "AUDIO";
+        CarrierSourceLabel = "NONE";
         SignalText = string.Empty;
         CarrierSenseDetail = "Carrier sense: none";
         _lastCarrierState = null;
@@ -726,10 +726,27 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             var output = _hardware.OpenMonitorOutput(audio.ReceiveAudioRate);
-            var monitor = new RxAudioMonitor(output, audio.ReceiveAudioRate, ex => OnUi(() => OnRxMonitorFault(ex)))
+            RxAudioMonitor monitor;
+            try
             {
-                VolumeDb = RxMonitorDb,
-            };
+                monitor = new RxAudioMonitor(output, audio.ReceiveAudioRate, ex => OnUi(() => OnRxMonitorFault(ex)))
+                {
+                    VolumeDb = RxMonitorDb,
+                };
+            }
+            catch
+            {
+                try
+                {
+                    (output as IDisposable)?.Dispose();
+                }
+                catch (Exception)
+                {
+                }
+
+                throw;
+            }
+
             monitor.SetMuted(Transmitting);
             _rxMonitor = monitor;
             _rxMonitorStation = station;

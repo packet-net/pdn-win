@@ -103,6 +103,60 @@ public class OfdmFmOptionTests
     }
 
     [Fact]
+    public async Task A_construction_warning_is_delivered_before_later_station_notices()
+    {
+        using var toRadio = new AudioWire(48000);
+        using var fromRadio = new AudioWire(48000);
+        var card = new WiredSoundCard("order", fromRadio, toRadio);
+        string missing = Path.Combine(Path.GetTempPath(), "pdnwin-missing-tait-" + Guid.NewGuid().ToString("N"));
+        await using var station = new SoundModemStation(card, new SoundModemStationOptions
+        {
+            Mode = "afsk1200",
+            CarrierSense = new CarrierSenseSettings
+            {
+                Kind = CarrierSenseKind.TaitCcdi,
+                TaitPort = missing,
+            },
+        });
+        var seen = new List<StationNotice>();
+        station.Notice += notice =>
+        {
+            lock (seen)
+            {
+                seen.Add(notice);
+            }
+        };
+
+        lock (seen)
+        {
+            seen.Should().Contain(n => n.Text.Contains("cannot open", StringComparison.Ordinal),
+                "the construction warning is delivered when the first subscriber attaches");
+        }
+
+        await station.SetModeAsync("afsk1200-il2p", TestContext.Current.CancellationToken);
+        for (int i = 0; i < 100; i++)
+        {
+            lock (seen)
+            {
+                if (seen.Any(n => n.Text.Contains("mode afsk1200-il2p", StringComparison.Ordinal)))
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+
+        lock (seen)
+        {
+            int warning = seen.FindIndex(n => n.Text.Contains("cannot open", StringComparison.Ordinal));
+            int mode = seen.FindIndex(n => n.Text.Contains("mode afsk1200-il2p", StringComparison.Ordinal));
+            warning.Should().BeGreaterThanOrEqualTo(0);
+            mode.Should().BeGreaterThan(warning, "the constructor warning comes before the later notice");
+        }
+    }
+
+    [Fact]
     public async Task A_quiet_input_in_ofdm_fm_warns_that_carrier_sense_needs_hiss()
     {
         using var toRadio = new AudioWire(48000);

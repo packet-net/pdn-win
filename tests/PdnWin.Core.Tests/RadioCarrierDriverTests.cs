@@ -37,7 +37,6 @@ public class RadioCarrierDriverTests
             ProgressRecheck = TimeSpan.FromMilliseconds(800),
             ProbeRetry = TimeSpan.FromMilliseconds(80),
             FaultPoll = TimeSpan.FromMilliseconds(20),
-            FailuresBeforeUnknown = 2,
         };
         var options = new TaitCcdiRadioOptions
         {

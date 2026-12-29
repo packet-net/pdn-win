@@ -113,11 +113,13 @@ public sealed class SoundModemStation :
     private OfdmFmSessionTuning? _sessionTuning;
     private int _ofdmLowLevelNoticed;
     private int _ofdmLowLevelRun;
+    private const int MaxPendingNotices = 64;
     private readonly object _noticeGate = new();
     private readonly Queue<StationNotice> _notices = new();
     private Action<StationNotice>? _notice;
     private Thread? _noticeThread;
     private bool _noticeStopped;
+    private int _noticeDropped;
 
     // Carrier sense from the shape of the receiver's audio, fed at the card's rate. See Build.
     private readonly FmShapeBusyDetector? _carrierSense;
@@ -195,14 +197,14 @@ public sealed class SoundModemStation :
             {
                 if (radio.RadioBusy is not null)
                 {
-                    BusyReading? reading = radio.BusyReading;
+                    BusyReading? reading = radio.RadioReading;
                     return new CarrierSenseStatus(
                         CarrierSenseSource.Radio, radio.Description, radio.LastRssiDbm,
                         reading?.LevelDb, reading?.ThresholdDb, radio.LinkDown, radio.Problem);
                 }
 
                 return new CarrierSenseStatus(
-                    _carrierSense is not null ? CarrierSenseSource.Audio : CarrierSenseSource.None,
+                    CarrierSenseSource.Audio,
                     audioDescription,
                     radio.LastRssiDbm,
                     audioReading?.LevelDb,
@@ -220,7 +222,7 @@ public sealed class SoundModemStation :
             }
 
             return new CarrierSenseStatus(
-                _carrierSense is not null ? CarrierSenseSource.Audio : CarrierSenseSource.None,
+                CarrierSenseSource.Audio,
                 audioDescription,
                 DetectorLevelDb: audioReading?.LevelDb,
                 DetectorThresholdDb: audioReading?.ThresholdDb,
@@ -245,7 +247,21 @@ public sealed class SoundModemStation :
     public int DspRate => _pipeline.Channel.SampleRate;
 
     /// <summary>Whether the channel is occupied (we are transmitting, or carrier sense says so).</summary>
-    public bool ChannelBusy => _pipeline.Channel.ChannelBusy;
+    public bool ChannelBusy
+    {
+        get
+        {
+            Pipeline pipeline = _pipeline;
+            if (pipeline.OfdmBackend is not null)
+            {
+                return _radioCarrier is { Opened: true } radio
+                    ? radio.Busy == true
+                    : _carrierSense?.Busy == true;
+            }
+
+            return pipeline.Channel.ChannelBusy;
+        }
+    }
 
     /// <inheritdoc />
     public ChannelAccess ChannelAccess => _access;
@@ -273,10 +289,42 @@ public sealed class SoundModemStation :
     {
         add
         {
+            List<StationNotice>? pending = null;
+            Action<StationNotice>? handlers = null;
             lock (_noticeGate)
             {
+                bool first = _notice is null;
                 _notice += value;
+                if (first && _notices.Count > 0)
+                {
+                    pending = new List<StationNotice>(_notices.Count + 1);
+                    while (_notices.Count > 0)
+                    {
+                        pending.Add(_notices.Dequeue());
+                    }
+
+                    if (_noticeDropped > 0)
+                    {
+                        pending.Add(new StationNotice(
+                            NoticeLevel.Warning,
+                            string.Create(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                $"diagnostics: {_noticeDropped} further notices were not kept while nobody was listening")));
+                        _noticeDropped = 0;
+                    }
+
+                    handlers = _notice;
+                }
+
                 Monitor.PulseAll(_noticeGate);
+            }
+
+            if (pending is not null && handlers is not null)
+            {
+                foreach (StationNotice notice in pending)
+                {
+                    Deliver(handlers, notice);
+                }
             }
         }
         remove
@@ -620,6 +668,12 @@ public sealed class SoundModemStation :
                 return;
             }
 
+            if (_notice is null && _notices.Count >= MaxPendingNotices)
+            {
+                _noticeDropped++;
+                return;
+            }
+
             _notices.Enqueue(notice);
             Monitor.PulseAll(_noticeGate);
         }
@@ -647,21 +701,24 @@ public sealed class SoundModemStation :
                 notice = _notices.Dequeue();
             }
 
-            if (handler is null)
+            if (handler is not null)
             {
-                continue;
+                Deliver(handler, notice);
             }
+        }
+    }
 
-            foreach (Action<StationNotice> subscriber in handler.GetInvocationList())
+    private static void Deliver(Action<StationNotice> handler, StationNotice notice)
+    {
+        foreach (Action<StationNotice> subscriber in handler.GetInvocationList())
+        {
+            try
             {
-                try
-                {
-                    subscriber(notice);
-                }
-                catch (Exception)
-                {
-                    // A subscriber's fault must not stop other subscribers or the station.
-                }
+                subscriber(notice);
+            }
+            catch (Exception)
+            {
+                // A subscriber's fault must not stop other subscribers or the station.
             }
         }
     }
@@ -708,6 +765,12 @@ public sealed class SoundModemStation :
     private static bool IsSupportedMode(string mode) =>
         string.Equals(mode, FmModes.OfdmFm, StringComparison.Ordinal) || ModemCatalog.IsKnown(mode);
 
+    /// <summary>The carrier source a channel is built with: the composite radio/audio source for
+    /// CSMA, or, for OFDM-FM, the radio's own busy assertion only so its host never treats the
+    /// audio-shape fallback as a radio indication.</summary>
+    internal static IChannelBusySource? CarrierSourceFor(bool ofdmFm, RadioCarrier? radio, IChannelBusySource? audio) =>
+        radio is { Opened: true } ? (ofdmFm ? radio.RadioOnly : radio) : audio;
+
     private void Activate(Pipeline pipeline)
     {
         ActivateSessions(pipeline);
@@ -747,7 +810,11 @@ public sealed class SoundModemStation :
         // Measured on air with GB7RDG and M9YYY-9 exchanging frames: our replies held 5 to 18 s,
         // and with frames arriving every few seconds, never sent at all. Where the detector has no
         // opinion (warming up, a dead or an additive path) the energy detector still answers.
-        IChannelBusySource? busySource = _radioCarrier is { Opened: true } ? _radioCarrier : _carrierSense;
+        // OFDM-FM's host must see only a radio's own carrier indication (never the audio-shape
+        // fallback, which it treats as a radio and would give the station 100 ms slots on the
+        // strength of an audio guess). Every other mode takes the composite source so CSMA falls
+        // open to the audio detector when the radio has no opinion.
+        IChannelBusySource? busySource = CarrierSourceFor(ofdmFm, _radioCarrier, _carrierSense);
         var channel = new SoundModemChannel(dspRate, _time, channelBusySource: busySource, audioFallback: busySource is null);
         Apply(channel.Csma, _access);
 

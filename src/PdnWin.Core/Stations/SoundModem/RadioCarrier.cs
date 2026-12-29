@@ -72,17 +72,16 @@ internal sealed record RadioCarrierTiming
 
     /// <summary>How long a busy report is believed with no change from the radio.</summary>
     public TimeSpan BusyBound { get; init; } = TimeSpan.FromSeconds(60);
-
-    /// <summary>Consecutive RSSI read failures before the polls stop and the link is probed.</summary>
-    public int FailuresBeforeUnknown { get; init; } = 3;
 }
 
 /// <summary>
 /// A Tait TM8100/TM8200 radio's own carrier sense, opened on its CCDI control port: DCD events
 /// and RSSI from the radio rather than an inference from the receiver's audio. Fails open on
 /// every failure: a port that will not open, a radio whose PROGRESS messages are refused or lost,
-/// a faulted link, an RSSI poll that stops answering, or a control port taken out of command mode
-/// all leave <see cref="RadioBusy"/> null and the station on the audio detector.
+/// a faulted link, or a control port taken out of command mode leaves <see cref="RadioBusy"/> null
+/// and the station on the audio detector. A DCD clear is not trusted on its own (it can be a
+/// latched pre-power-cycle state): without an RSSI threshold it is confirmed by the receiver
+/// audio, and with one by a freshly read RSSI below the threshold.
 /// </summary>
 internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAsyncDisposable
 {
@@ -133,6 +132,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         Port = settings.TaitPort ?? string.Empty;
         Baud = settings.TaitBaud;
         _rssiBusyAboveDbm = settings.TaitBusyAboveDbm == 0 ? null : settings.TaitBusyAboveDbm;
+        RadioOnly = new RadioOnlySource(this);
         try
         {
             _radio = open(settings);
@@ -152,7 +152,9 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         }
 
         Description = $"Tait CCDI on {Port} at {Baud} baud, "
-            + (_rssiBusyAboveDbm is double above ? $"DCD plus RSSI above {above:0} dBm" : "DCD only");
+            + (_rssiBusyAboveDbm is double above
+                ? $"DCD plus RSSI above {above:0} dBm"
+                : _audio is not null ? "DCD busy, clear confirmed by the receiver audio" : "DCD busy");
 
         _stopping = new CancellationTokenSource();
         _lastDcdChange = time.GetUtcNow();
@@ -207,6 +209,11 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
     public bool Opened => _radio is not null;
 
+    /// <summary>The radio as a carrier indication for OFDM-FM: busy is asserted from the radio,
+    /// clear only when freshly confirmed (an RSSI threshold below its setting), otherwise no
+    /// indication so the station uses its own receiver-audio detector.</summary>
+    public IChannelBusySource RadioOnly { get; }
+
     /// <summary>The radio's own answer, or null when it has none: no report yet, PROGRESS refused or
     /// lost, the link faulted or taken out of command mode, an RSSI threshold unknown, or a busy
     /// held past its bound.</summary>
@@ -226,7 +233,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
             DateTimeOffset changed;
             lock (_gate)
             {
-                if (_disposed || _faulted || !_progressOn || _progressError is not null || _trouble is not null || _rssiError is not null)
+                if (_disposed || _faulted || !_progressOn || _progressError is not null || _trouble is not null)
                 {
                     return null;
                 }
@@ -241,31 +248,82 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 dcd = null;
             }
 
-            bool? above = _rssiBusyAboveDbm is double threshold && rssiKnown ? rssiDbm > threshold : null;
-            return Combine(dcd, above);
+            bool threshold = _rssiBusyAboveDbm is not null;
+            bool? above = _rssiBusyAboveDbm is double limit && rssiKnown ? rssiDbm > limit : null;
+            if (dcd == true || above == true)
+            {
+                return true;
+            }
+
+            // A clear from DCD alone can be a latched state from before a radio power cycle that
+            // lost its progress messages. A threshold's clear is backed by a freshly read RSSI;
+            // without a threshold, clear needs the receiver audio to agree in Busy below.
+            return threshold ? dcd is false && above is false ? false : null : dcd;
+        }
+    }
+
+    /// <summary>The radio's own reading for the tooltip, never the audio fallback's.</summary>
+    public BusyReading? RadioReading
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed || _rssiBusyAboveDbm is not double above || !_rssiKnown
+                    ? null
+                    : new BusyReading(_rssiDbm, above);
+            }
         }
     }
 
     /// <inheritdoc />
-    public bool? Busy => RadioBusy ?? _audio?.Busy;
+    public bool? Busy
+    {
+        get
+        {
+            bool? radio = RadioBusy;
+            if (radio == true)
+            {
+                return true;
+            }
+
+            if (_rssiBusyAboveDbm is not null && radio is false)
+            {
+                return false;
+            }
+
+            // DCD-only (or a radio with no opinion): the audio detector decides, and a DCD clear
+            // never overrules it. A radio-only busy assertion is still honoured above.
+            return _audio?.Busy;
+        }
+    }
 
     /// <inheritdoc />
     public BusyReading? BusyReading
     {
         get
         {
-            bool? radioBusy = RadioBusy;
-            if (radioBusy is not null)
+            bool? radio = RadioBusy;
+            if (radio == true || (_rssiBusyAboveDbm is not null && radio is false))
             {
-                lock (_gate)
-                {
-                    return _disposed || _rssiBusyAboveDbm is not double above || !_rssiKnown
-                        ? null
-                        : new BusyReading(_rssiDbm, above);
-                }
+                return RadioReading;
             }
 
             return _audioReading?.BusyReading;
+        }
+    }
+
+    private bool? RadioIndication
+    {
+        get
+        {
+            bool? radio = RadioBusy;
+            if (radio == true)
+            {
+                return true;
+            }
+
+            return _rssiBusyAboveDbm is not null && radio is false ? false : null;
         }
     }
 
@@ -301,7 +359,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
             lock (_gate)
             {
-                return _faulted || _progressError is not null || _trouble is not null || _rssiError is not null;
+                return _faulted || _progressError is not null || _trouble is not null;
             }
         }
     }
@@ -419,14 +477,6 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         _stopping?.Dispose();
     }
 
-    private static bool? Combine(bool? dcd, bool? rssiAboveThreshold) =>
-        (dcd, rssiAboveThreshold) switch
-        {
-            (null, null) => null,
-            (true, _) or (_, true) => true,
-            _ => false,
-        };
-
     private void OnCarrierSenseChanged(object? sender, CarrierSenseChange change)
     {
         lock (_gate)
@@ -541,7 +591,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
 
                     if (recovered)
                     {
-                        Notify($"{ErrorPrefix}{Port}: the radio is answering again, PROGRESS messages on");
+                        Notify($"{ErrorPrefix}{Port}: the radio is answering, PROGRESS messages on");
                     }
 
                     nextProgress = _time.GetUtcNow() + _timing.ProgressRecheck;
@@ -573,7 +623,6 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                         {
                             _progressOn = false;
                             _progressError = e.Message;
-                            _trouble = "the radio stopped answering";
                             _rssiKnown = false;
                             _rssiError = null;
                             first = !_progressNoticeSent;
@@ -644,6 +693,7 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 _progressOn = false;
                 _progressError = null;
                 _trouble = null;
+                _progressNoticeSent = true;
                 _rssiKnown = false;
                 _rssiError = null;
                 _rssiFailures = 0;
@@ -688,7 +738,6 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
         }
         catch (Exception e)
         {
-            bool giveUp;
             bool first;
             lock (_gate)
             {
@@ -696,21 +745,21 @@ internal sealed class RadioCarrier : IChannelBusySource, IBusyReadingSource, IAs
                 _rssiKnown = false;
                 _rssiError = e.Message;
                 first = !_rssiNoticeSent;
-                giveUp = _rssiFailures >= _timing.FailuresBeforeUnknown;
-                if (giveUp)
-                {
-                    _rssiNoticeSent = true;
-                    _trouble = $"RSSI reads failing ({e.Message}); using audio until the radio answers";
-                }
+                _rssiNoticeSent = true;
             }
 
-            if (giveUp && first)
+            if (first)
             {
-                Notify($"{ErrorPrefix}RSSI reads failing ({e.Message}); using audio until the radio answers.");
+                Notify($"{ErrorPrefix}RSSI reads failing ({e.Message}); using audio where the radio has no opinion.");
             }
 
             return false;
         }
+    }
+
+    private sealed class RadioOnlySource(RadioCarrier owner) : IChannelBusySource
+    {
+        public bool? Busy => owner.RadioIndication;
     }
 
     private async Task DelayAsync(TimeSpan delay, CancellationToken token)

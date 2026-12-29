@@ -133,7 +133,7 @@ with the version it shipped in; when something is decided, write it here.
   with the mode picker driving the TNC's mode switches. It has no spectrum or input level, so those
   panes stay empty and say why. The monitor comes from a tee on the KISS transport.
 - **Tait (FM).** A Tait mobile (TM8100 family) on a sound card interface, with the radio's control
-  link (packet.net's `Packet.Ax25.Radio.Tait`, CCDI) supplying carrier sense and signal strength
+  link (packet.net's `Packet.Radio.Tait`, CCDI) supplying carrier sense and signal strength
   instead of the audio-derived detector, and channel selection from the app. Carrier sense and RSSI
   from the Tait control port are done (Settings > Carrier sense, shown beside the DCD lamp); channel
   selection, and a Tait-plus-NinoTNC pairing, are still to do.

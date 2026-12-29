@@ -193,7 +193,7 @@
                                      AutomationProperties.Name="Tait RSSI threshold" />
                             <TextBlock Text="dBm (0 = DCD only, e.g. -75)" Classes="hint" Margin="8,0,0,0" VerticalAlignment="Center" />
                         </StackPanel>
-                        <TextBlock Classes="hint" Margin="110,0,0,0" Text="Audio reads carrier detect from the receiver's squelch quieting. A Tait TM8100/TM8200 on its CCDI control port gives its own DCD events and RSSI meter; the port needs command mode at 28800 baud, and the RSSI threshold should be measured on your own station before using it." />
+                        <TextBlock Classes="hint" Margin="110,0,0,0" Text="Audio reads carrier detect from the receiver's squelch quieting. A Tait TM8100/TM8200 on its CCDI control port gives its own DCD events and RSSI meter; the port needs command mode at the radio's programmed baud (28800 is the factory default), and the RSSI threshold should be measured on your own station before using it." />
                     </StackPanel>
                 </Border>
 

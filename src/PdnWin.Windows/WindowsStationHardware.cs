@@ -1,5 +1,6 @@
 using System.IO.Ports;
 using M0LTE.Radio.Audio;
+using NAudio.CoreAudioApi;
 using Packet.SoundModem.Windows;
 using PdnWin.Core.Settings;
 using PdnWin.Hosting;
@@ -97,8 +98,31 @@ public sealed class WindowsStationHardware : IStationHardware
     }
 
     /// <inheritdoc />
-    public IAudioOutput OpenMonitorOutput(int sampleRate) =>
-        new WasapiAudioOutput(null, sampleRate, TimeSpan.FromMilliseconds(250));
+    public IAudioOutput OpenMonitorOutput(int sampleRate)
+    {
+        string? endpoint = OnMta(() =>
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            if (!enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia))
+            {
+                return null;
+            }
+
+            using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            return device.ID;
+        });
+        if (endpoint is null)
+        {
+            throw new InvalidOperationException("Windows has no default playback device");
+        }
+
+        return new WasapiAudioOutput(endpoint, sampleRate, TimeSpan.FromMilliseconds(100));
+    }
+
+    private static T OnMta<T>(Func<T> work) =>
+        Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA
+            ? work()
+            : Task.Run(work).GetAwaiter().GetResult();
 
     private static List<string> ApplyHygiene(InterfaceSettings settings, Action<string> note)
     {
