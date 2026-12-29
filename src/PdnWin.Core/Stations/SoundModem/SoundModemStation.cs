@@ -114,8 +114,10 @@ public sealed class SoundModemStation :
     private int _ofdmLowLevelNoticed;
     private int _ofdmLowLevelRun;
     private const int MaxPendingNotices = 64;
+    private const int MaxQueuedNotices = 4096;
     private readonly object _noticeGate = new();
     private readonly Queue<StationNotice> _notices = new();
+    private readonly List<TaskCompletionSource> _noticeWaiters = [];
     private Action<StationNotice>? _notice;
     private Thread? _noticeThread;
     private bool _noticeStopped;
@@ -210,7 +212,7 @@ public sealed class SoundModemStation :
                     audioReading?.LevelDb,
                     audioReading?.ThresholdDb,
                     radio.LinkDown,
-                    radio.Problem ?? $"{radio.Port}: waiting for the radio's first carrier report; using audio");
+                    radio.Problem ?? $"{radio.Port}: waiting for the radio's carrier report; using audio");
             }
 
             string? problem = null;
@@ -252,14 +254,9 @@ public sealed class SoundModemStation :
         get
         {
             Pipeline pipeline = _pipeline;
-            if (pipeline.OfdmBackend is not null)
-            {
-                return _radioCarrier is { Opened: true } radio
-                    ? radio.Busy == true
-                    : _carrierSense?.Busy == true;
-            }
-
-            return pipeline.Channel.ChannelBusy;
+            return pipeline.OfdmBackend is { } ofdm
+                ? ofdm.ChannelBusy
+                : pipeline.Channel.ChannelBusy;
         }
     }
 
@@ -289,49 +286,43 @@ public sealed class SoundModemStation :
     {
         add
         {
-            List<StationNotice>? pending = null;
-            Action<StationNotice>? handlers = null;
+            if (value is null)
+            {
+                return;
+            }
+
             lock (_noticeGate)
             {
+                if (_noticeStopped)
+                {
+                    return;
+                }
+
                 bool first = _notice is null;
                 _notice += value;
-                if (first && _notices.Count > 0)
+                if (first && _noticeDropped > 0)
                 {
-                    pending = new List<StationNotice>(_notices.Count + 1);
-                    while (_notices.Count > 0)
-                    {
-                        pending.Add(_notices.Dequeue());
-                    }
-
-                    if (_noticeDropped > 0)
-                    {
-                        pending.Add(new StationNotice(
-                            NoticeLevel.Warning,
-                            string.Create(
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                $"diagnostics: {_noticeDropped} further notices were not kept while nobody was listening")));
-                        _noticeDropped = 0;
-                    }
-
-                    handlers = _notice;
+                    _notices.Enqueue(DroppedSummary(_noticeDropped));
+                    _noticeDropped = 0;
                 }
 
                 Monitor.PulseAll(_noticeGate);
             }
-
-            if (pending is not null && handlers is not null)
-            {
-                foreach (StationNotice notice in pending)
-                {
-                    Deliver(handlers, notice);
-                }
-            }
         }
         remove
         {
+            if (value is null)
+            {
+                return;
+            }
+
             lock (_noticeGate)
             {
                 _notice -= value;
+                if (_notice is null)
+                {
+                    CompleteNoticeWaitersLocked();
+                }
             }
         }
     }
@@ -668,10 +659,17 @@ public sealed class SoundModemStation :
                 return;
             }
 
-            if (_notice is null && _notices.Count >= MaxPendingNotices)
+            int limit = _notice is null ? MaxPendingNotices : MaxQueuedNotices;
+            if (_notices.Count >= limit)
             {
                 _noticeDropped++;
                 return;
+            }
+
+            if (_noticeDropped > 0 && _notices.Count < limit - 1)
+            {
+                _notices.Enqueue(DroppedSummary(_noticeDropped));
+                _noticeDropped = 0;
             }
 
             _notices.Enqueue(notice);
@@ -705,8 +703,56 @@ public sealed class SoundModemStation :
             {
                 Deliver(handler, notice);
             }
+
+            lock (_noticeGate)
+            {
+                if (_notices.Count == 0)
+                {
+                    CompleteNoticeWaitersLocked();
+                }
+            }
         }
     }
+
+    /// <summary>Completes once every notice raised so far has been handed to the current
+    /// subscriber. Used by the front-end before logging its own startup lines so a warning from
+    /// construction comes first.</summary>
+    internal Task WhenNoticesDeliveredAsync()
+    {
+        lock (_noticeGate)
+        {
+            if (_noticeStopped || _notice is null || _notices.Count == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _noticeWaiters.Add(waiter);
+            return waiter.Task;
+        }
+    }
+
+    private void CompleteNoticeWaitersLocked()
+    {
+        if (_noticeWaiters.Count == 0)
+        {
+            return;
+        }
+
+        foreach (TaskCompletionSource waiter in _noticeWaiters)
+        {
+            waiter.TrySetResult();
+        }
+
+        _noticeWaiters.Clear();
+    }
+
+    private static StationNotice DroppedSummary(int count) =>
+        new(
+            NoticeLevel.Warning,
+            string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"diagnostics: {count} further notices were not shown"));
 
     private static void Deliver(Action<StationNotice> handler, StationNotice notice)
     {
@@ -733,6 +779,7 @@ public sealed class SoundModemStation :
             }
 
             _noticeStopped = true;
+            CompleteNoticeWaitersLocked();
             Monitor.PulseAll(_noticeGate);
         }
 

@@ -119,12 +119,6 @@ public sealed class WindowTests(Ui ui) : IDisposable
 
             model.ToggleRxMonitorCommand.Execute(null);
             model.RxMonitorOn.Should().BeFalse();
-            for (int i = 0; i < 40 && !output.Disposed; i++)
-            {
-                await Task.Delay(10);
-                Ui.Settle();
-            }
-
             output.Disposed.Should().BeTrue("stopping the monitor closes its playback output");
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: listening", StringComparison.Ordinal));
             model.Sessions.Console.Lines.Should().Contain(l => l.Text.Contains("RX monitor: off", StringComparison.Ordinal));

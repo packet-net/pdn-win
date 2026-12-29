@@ -37,8 +37,8 @@ Raspberry Pi OS it is also in the [packet-net apt repository](https://packet-net
   computer's default output, muted while transmitting, with a volume slider (never above 0 dB).
 - **Carrier sense source**: audio FM squelch shaping by default, or a Tait TM8100/TM8200 CCDI
   control port for the radio's own DCD events and RSSI meter (port, baud and optional RSSI
-  threshold in Settings). The DCD lamp shows `AUDIO` or `RADIO` and the radio's RSSI, with a
-  tooltip saying what is wrong if a radio falls back to audio.
+  threshold in Settings). The DCD lamp shows `AUDIO`, `RADIO` or `NONE` (no station running) and
+  the radio's RSSI, with a tooltip saying what is wrong if a radio falls back to audio.
 - **Heard**: who is on the channel, most recent first.
 - **Spectrum and waterfall**: the station page's look, each its own pane, with the callsign and
   SNR of every decoded frame tagged where it was heard.

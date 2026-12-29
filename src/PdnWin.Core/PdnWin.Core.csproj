@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="PdnWin.Core.Tests" />
+    <InternalsVisibleTo Include="PdnWin.Presentation" />
   </ItemGroup>
 
 </Project>

@@ -16,6 +16,7 @@ public sealed class RxAudioMonitor : IDisposable
     private readonly float[] _ring;
     private readonly int _chunk;
     private readonly Thread _thread;
+    private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _head;
     private int _count;
     private float _gain = 1f;
@@ -37,6 +38,9 @@ public sealed class RxAudioMonitor : IDisposable
         _thread = new Thread(Run) { IsBackground = true, Name = "rx-monitor" };
         _thread.Start();
     }
+
+    /// <summary>Completes once the writer thread has exited and the output has been closed.</summary>
+    public Task Closed => _closed.Task;
 
     /// <summary>The software gain in dB, never above 0.</summary>
     public double VolumeDb
@@ -110,9 +114,10 @@ public sealed class RxAudioMonitor : IDisposable
     }
 
     /// <inheritdoc />
-    /// <remarks>Signals the writer thread and returns without waiting or closing the output:
-    /// the writer owns the output and closes it once it has left any blocking write, because
-    /// closing an ALSA PCM concurrently with a write is undefined.</remarks>
+    /// <remarks>Signals the writer thread and waits briefly for it to leave any write and close
+    /// the output itself; closing an ALSA PCM concurrently with a write is undefined. A write
+    /// that is still blocked after the bound keeps ownership of the output, which is closed when
+    /// it returns (see <see cref="Closed"/>).</remarks>
     public void Dispose()
     {
         lock (_gate)
@@ -126,6 +131,8 @@ public sealed class RxAudioMonitor : IDisposable
             _stopping = true;
             Monitor.PulseAll(_gate);
         }
+
+        _thread.Join(TimeSpan.FromMilliseconds(200));
     }
 
     private void DisposeOutput()
@@ -213,6 +220,7 @@ public sealed class RxAudioMonitor : IDisposable
         finally
         {
             DisposeOutput();
+            _closed.TrySetResult();
         }
     }
 }

@@ -72,6 +72,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string? _requestedMode;
     private bool _modeSwitching;
     private RxAudioMonitor? _rxMonitor;
+    private RxAudioMonitor? _closingRxMonitor;
     private SoundModemStation? _rxMonitorStation;
 
     [ObservableProperty]
@@ -490,6 +491,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 Note(notice);
             }
         });
+        try
+        {
+            await station.WhenNoticesDeliveredAsync().WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        catch (TimeoutException)
+        {
+        }
+
         UpdateCarrierSense(announce: true);
         if (string.Equals(Settings.Modem.Mode, FmModes.OfdmFm, StringComparison.Ordinal))
         {
@@ -705,6 +714,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        if (_closingRxMonitor is { } closing)
+        {
+            if (!closing.Closed.IsCompleted)
+            {
+                Sessions.Console.Note("RX monitor: the previous output is still closing");
+                return;
+            }
+
+            _closingRxMonitor = null;
+        }
+
         if (_station is not { } station || !IsLive)
         {
             Sessions.Console.Note("RX monitor: start the station first");
@@ -784,6 +804,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         RxMonitorOn = false;
         monitor?.Dispose();
+        if (monitor is not null && !monitor.Closed.IsCompleted)
+        {
+            _closingRxMonitor = monitor;
+        }
+
         if (note)
         {
             Sessions.Console.Note("RX monitor: off");

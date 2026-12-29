@@ -25,7 +25,7 @@ public class RxAudioMonitorTests
     }
 
     [Fact]
-    public async Task Disposing_does_not_close_the_output_while_a_write_is_blocked()
+    public async Task Disposing_is_bounded_does_not_close_the_output_while_a_write_is_blocked_and_closes_it_after()
     {
         var output = new BlockingOutput(48000);
         var monitor = new RxAudioMonitor(output, 48000);
@@ -34,11 +34,13 @@ public class RxAudioMonitorTests
 
         var watch = Stopwatch.StartNew();
         monitor.Dispose();
-        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(250), "disposing must not block the UI thread");
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1), "disposing waits only a bounded time");
         output.Disposed.Task.IsCompleted.Should().BeFalse("the writer still owns the output until its write returns");
+        monitor.Closed.IsCompleted.Should().BeFalse();
 
         output.Release.TrySetResult();
         await output.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await monitor.Closed.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         output.DisposedDuringWrite.Should().BeFalse("the output was closed only after the blocking write returned");
     }
 

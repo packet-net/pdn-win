@@ -33,6 +33,7 @@ internal sealed class OfdmFmBackend : IDisposable
     private HashSet<string> _reportedFrames = [];
     private Exception? _lastFailure;
     private int _monitorFaultedOnce;
+    private volatile bool _channelBusy;
     private double _traceTokens = TraceBurst;
     private DateTimeOffset _traceRefilled;
     private int _traceSuppressed;
@@ -67,6 +68,7 @@ internal sealed class OfdmFmBackend : IDisposable
         Port.FrameReceived += OnFrameReceived;
         Host.Trace += OnTrace;
         Host.LinkState += OnLinkState;
+        Host.ChannelBusy += OnChannelBusy;
         // The README promises the measured signal, speed and format choices, lead learning and
         // hiss-floor hints; those are Detail lines, and the host filters to Flow until told.
         Host.TraceLevel = TraceLevel.Detail;
@@ -82,6 +84,10 @@ internal sealed class OfdmFmBackend : IDisposable
     public ModemAx25Transport Frames { get; }
 
     public OfdmFmSessionTuning Sessions { get; }
+
+    /// <summary>The OFDM-FM station's own channel-busy state, including its receiver-audio
+    /// quieting and the radio indication its host was given.</summary>
+    public bool ChannelBusy => _channelBusy;
 
     /// <summary>True once for each actual transmission completion. Coalesced waiters of the same
     /// frame all see the same Completed instant and bytes, so only the first reports a monitor
@@ -130,6 +136,7 @@ internal sealed class OfdmFmBackend : IDisposable
             Port.FrameReceived -= OnFrameReceived;
             Host.Trace -= OnTrace;
             Host.LinkState -= OnLinkState;
+            Host.ChannelBusy -= OnChannelBusy;
             _monitor.Writer.TryComplete();
             try
             {
@@ -177,6 +184,14 @@ internal sealed class OfdmFmBackend : IDisposable
     }
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    private void OnChannelBusy(ChannelBusyEvent e)
+    {
+        if (!_disposed)
+        {
+            _channelBusy = e.Busy;
+        }
+    }
 
     // Runs inside the host's lock: copy the frame out and return, so nothing slower (the monitor
     // formatter, the UI) runs there.

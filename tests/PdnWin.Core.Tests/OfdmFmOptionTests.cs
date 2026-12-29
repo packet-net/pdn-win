@@ -126,11 +126,11 @@ public class OfdmFmOptionTests
                 seen.Add(notice);
             }
         };
-
+        await station.WhenNoticesDeliveredAsync().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         lock (seen)
         {
             seen.Should().Contain(n => n.Text.Contains("cannot open", StringComparison.Ordinal),
-                "the construction warning is delivered when the first subscriber attaches");
+                "the construction warning is delivered to the first subscriber");
         }
 
         await station.SetModeAsync("afsk1200-il2p", TestContext.Current.CancellationToken);
